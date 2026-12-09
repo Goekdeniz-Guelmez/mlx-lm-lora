@@ -8,6 +8,8 @@ within a block during backward rather than retaining the whole sequence.
 
 from __future__ import annotations
 
+from .mlx_lm_compat import gated_delta_module, model_module
+
 _RECURRENT_MODEL_MODULES = frozenset(
     {
         "bailing_moe_linear",
@@ -21,6 +23,7 @@ _RECURRENT_MODEL_MODULES = frozenset(
         "plamo2",
         "qwen3_5",
         "qwen3_next",
+        "qwen4_exp",
     }
 )
 
@@ -31,8 +34,16 @@ def model_uses_recurrence(model) -> bool:
     if not callable(modules):
         return False
     for _, module in modules():
-        module_name = type(module).__module__.rsplit(".", maxsplit=1)[-1]
-        if module_name in _RECURRENT_MODEL_MODULES:
+        module_type = type(module)
+        # Models are flat files in older mlx-lm (``mlx_lm.models.qwen3_5``) and
+        # packages in newer ones (``mlx_lm.models.qwen3_5.layers``), so look at
+        # every component of the module path, not only the last.
+        if _RECURRENT_MODEL_MODULES.intersection(module_type.__module__.split(".")):
+            return True
+        # Gated-delta layers of mlx-lm models not listed above.
+        if module_type.__module__.startswith(
+            "mlx_lm.models."
+        ) and module_type.__name__.endswith("GatedDeltaNet"):
             return True
     return False
 
@@ -50,11 +61,11 @@ def enable_memory_safe_recurrences(chunk_size: int = 64) -> None:
         raise ValueError("recurrent chunk size must be a positive integer")
 
     import mlx.core as mx
-    from mlx_lm.models import gated_delta
 
     from .trainer.fast_vjp import enable_fast_vjps
 
     enable_fast_vjps()
+    gated_delta = gated_delta_module()
 
     if not getattr(gated_delta, "_mlx_lm_lora_memory_safe", False):
         step = gated_delta._gated_delta_step_ops
@@ -111,12 +122,9 @@ def enable_memory_safe_recurrences(chunk_size: int = 64) -> None:
         gated_delta.gated_delta_ops = checkpointed_gated_delta
         gated_delta._mlx_lm_lora_memory_safe = True
 
-    try:
-        from mlx_lm.models import bailing_moe_linear
-    except ImportError:
-        bailing_moe_linear = None
+    bailing_moe_linear = model_module("bailing_moe_linear")
 
-    if bailing_moe_linear is not None and not getattr(
+    if hasattr(bailing_moe_linear, "recurrent_gla") and not getattr(
         bailing_moe_linear, "_mlx_lm_lora_memory_safe", False
     ):
 
@@ -154,12 +162,11 @@ def enable_memory_safe_recurrences(chunk_size: int = 64) -> None:
     # Older Mamba and Jamba implementations own their recurrent Python loops
     # instead of using mlx_lm.models.ssm.  Keep their math unchanged and put
     # checkpoint boundaries around short contiguous time spans.
-    try:
-        from mlx_lm.models import mamba
-    except ImportError:
-        mamba = None
+    mamba = model_module("mamba")
 
-    if mamba is not None and not getattr(mamba, "_mlx_lm_lora_memory_safe", False):
+    if hasattr(mamba, "MambaBlock") and not getattr(
+        mamba, "_mlx_lm_lora_memory_safe", False
+    ):
 
         def checkpointed_mamba_process(self, x, conv_cache, state_cache):
             _, length, _ = x.shape
@@ -201,10 +208,7 @@ def enable_memory_safe_recurrences(chunk_size: int = 64) -> None:
         mamba.MambaBlock._process_sequence = checkpointed_mamba_process
         mamba._mlx_lm_lora_memory_safe = True
 
-    try:
-        from mlx_lm.models import jamba
-    except ImportError:
-        jamba = None
+    jamba = model_module("jamba")
 
     jamba_mixer = getattr(jamba, "JambaMambaMixer", None)
     if jamba_mixer is not None and not getattr(
