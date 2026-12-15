@@ -336,6 +336,39 @@ class GRPORewardsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one reward per completion"):
             self.calculate([reward])
 
+    def test_advantage_epsilon_sets_the_normalizer(self):
+        def reward(prompts, completions, answer, types=None):
+            return [1.0, 3.0]
+
+        args = (["p", "p"], ["a", "b"], ["x", "x"], [None, None], [0, 0], [0])
+        # Group mean 2, population std 1: advantages are +-1 / (1 + epsilon).
+        for epsilon, kwargs in ((1e-4, {}), (1e-8, {"advantage_epsilon": 1e-8})):
+            advantages, _ = grpo.calculate_rewards_and_advantages(
+                [reward], *args, **kwargs
+            )
+            np.testing.assert_allclose(
+                np.array(advantages),
+                np.array([-1.0, 1.0], dtype=np.float32) / np.float32(1 + epsilon),
+                rtol=1e-7,
+            )
+
+    def test_advantage_epsilon_must_be_positive_and_finite(self):
+        def reward(prompts, completions, answer, types=None):
+            return [1.0]
+
+        for epsilon in (0.0, -1e-8, float("inf"), float("nan")):
+            with self.assertRaisesRegex(ValueError, "advantage_epsilon"):
+                grpo.calculate_rewards_and_advantages(
+                    [reward],
+                    ["p"],
+                    ["c"],
+                    ["a"],
+                    [None],
+                    [0],
+                    [0],
+                    advantage_epsilon=epsilon,
+                )
+
 
 class GRPOLifecycleTest(unittest.TestCase):
     def test_evaluation_bounds_scoring_batch_size(self):
@@ -584,6 +617,79 @@ class GRPOLifecycleTest(unittest.TestCase):
         self.assertEqual(seen, [0, 1, 2])
         self.assertEqual(optimizer.step.item(), 2)
         self.assertTrue(mx.all(mx.isfinite(model.weight)).item())
+
+    def test_training_and_evaluation_pass_advantage_epsilon(self):
+        seen = []
+        real = grpo.calculate_rewards_and_advantages
+
+        def recording(*args, **kwargs):
+            seen.append(kwargs["advantage_epsilon"])
+            return real(*args, **kwargs)
+
+        def generate(**kwargs):
+            return [mx.array([0]), mx.array([1])], ["a", "b"], [0, 0]
+
+        def reward(**kwargs):
+            return [1.0, 3.0]
+
+        def batches(**kwargs):
+            while True:
+                yield ([[0]], [[]], ["0"], ["answer"], None)
+
+        model = TableModel()
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            grpo, "generate_grpo", generate
+        ), patch.object(grpo, "calculate_rewards_and_advantages", recording):
+            args = grpo.GRPOTrainingArgs(
+                iters=1,
+                batch_size=1,
+                group_size=2,
+                steps_per_report=1,
+                steps_per_save=10,
+                beta=0,
+                advantage_epsilon=1e-8,
+                adapter_file=Path(directory) / "adapter.safetensors",
+            )
+            grpo.train_grpo(
+                model,
+                None,
+                None,
+                optim.SGD(learning_rate=0.01),
+                [],
+                reward_funcs=[reward],
+                args=args,
+                iterate_batches=batches,
+            )
+            grpo.evaluate_grpo(
+                model,
+                None,
+                [([0], [], "0", "answer")],
+                None,
+                1,
+                1,
+                0.0,
+                0.2,
+                None,
+                2,
+                8,
+                4,
+                0.8,
+                1.0,
+                0,
+                0.0,
+                reward_funcs=[reward],
+                iterate_batches=batches,
+                advantage_epsilon=1e-6,
+            )
+        self.assertEqual(seen, [1e-8, 1e-6])
+
+    def test_cli_and_config_default_advantage_epsilon(self):
+        from mlx_lm_lora import train
+
+        self.assertEqual(train.CONFIG_DEFAULTS["advantage_epsilon"], 1e-4)
+        parsed = train.build_parser().parse_args(["--advantage-epsilon", "1e-8"])
+        self.assertEqual(parsed.advantage_epsilon, 1e-8)
+        self.assertIsNone(train.build_parser().parse_args([]).advantage_epsilon)
 
 
 if __name__ == "__main__":
