@@ -36,7 +36,12 @@ from .trainer.grpo_reward_functions import (
     get_reward_function,
     list_available_reward_functions,
 )
-from .trainer.grpo_trainer import GRPOTrainingArgs, evaluate_grpo, train_grpo
+from .trainer.grpo_trainer import (
+    DEFAULT_ADVANTAGE_EPSILON,
+    GRPOTrainingArgs,
+    evaluate_grpo,
+    train_grpo,
+)
 from .trainer.klpo_trainer import KLPOTrainingArgs, evaluate_klpo, train_klpo
 from .trainer.online_dpo_trainer import (
     OnlineDPOTrainingArgs,
@@ -155,7 +160,7 @@ CONFIG_DEFAULTS = {
     "reward_functions_file": None,
     "grpo_loss_type": "grpo",
     "importance_sampling_level": "token",
-    "advantage_epsilon": 1e-4,
+    "advantage_epsilon": DEFAULT_ADVANTAGE_EPSILON,
     "klpo_route": "token",
     "klpo_kl_estimator": "mc",
     "klpo_mc_samples": 128,
@@ -575,7 +580,8 @@ def build_parser():
         type=float,
         help=(
             "Positive constant added to each group's reward standard deviation "
-            "when normalizing GRPO advantages (default: 1e-4)."
+            "when normalizing GRPO advantages "
+            f"(default: {DEFAULT_ADVANTAGE_EPSILON:g})."
         ),
         default=None,
     )

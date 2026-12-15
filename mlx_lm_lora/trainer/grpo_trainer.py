@@ -28,6 +28,14 @@ from .online_rl_utils import (
 )
 from .sft_trainer import SFTTrainingArgs, average_gradients, grad_checkpoint
 
+#: Added to each group's reward standard deviation when normalizing advantages.
+DEFAULT_ADVANTAGE_EPSILON = 1e-4
+
+
+def _check_advantage_epsilon(advantage_epsilon: float) -> None:
+    if not (np.isfinite(advantage_epsilon) and advantage_epsilon > 0):
+        raise ValueError("advantage_epsilon must be a positive finite number.")
+
 
 @dataclass
 class GRPOTrainingArgs(SFTTrainingArgs):
@@ -81,7 +89,7 @@ class GRPOTrainingArgs(SFTTrainingArgs):
         },
     )
     advantage_epsilon: float = field(
-        default=1e-4,
+        default=DEFAULT_ADVANTAGE_EPSILON,
         metadata={
             "help": (
                 "Positive constant added to each group's reward standard "
@@ -303,7 +311,7 @@ def calculate_rewards_and_advantages(
     batch_indices: List[int],
     unique_prompt_indices: List[int],
     reward_weights: Optional[List[float]] = None,
-    advantage_epsilon: float = 1e-4,
+    advantage_epsilon: float = DEFAULT_ADVANTAGE_EPSILON,
 ):
     """Evaluate each reward once and normalize groups on the CPU.
 
@@ -313,8 +321,7 @@ def calculate_rewards_and_advantages(
     """
     if not reward_funcs or not all_completion_texts:
         raise ValueError("At least one reward function and completion are required.")
-    if not (np.isfinite(advantage_epsilon) and advantage_epsilon > 0):
-        raise ValueError("advantage_epsilon must be a positive finite number.")
+    _check_advantage_epsilon(advantage_epsilon)
     if reward_weights is not None and len(reward_weights) != len(reward_funcs):
         raise ValueError(
             "Number of reward weights must match number of reward functions"
@@ -391,7 +398,12 @@ def calculate_rewards_and_advantages(
 
 
 def _rollout_rewards(
-    batch, texts, indices, reward_funcs, reward_weights, advantage_epsilon=1e-4
+    batch,
+    texts,
+    indices,
+    reward_funcs,
+    reward_weights,
+    advantage_epsilon=DEFAULT_ADVANTAGE_EPSILON,
 ):
     _, _, prompts, answers, types = batch
     return calculate_rewards_and_advantages(
@@ -660,7 +672,7 @@ def evaluate_grpo(
     grpo_loss_type: str = "grpo",
     importance_sampling_level: str = "token",
     end_answer_token: str = "</answer>",
-    advantage_epsilon: float = 1e-4,
+    advantage_epsilon: float = DEFAULT_ADVANTAGE_EPSILON,
 ):
     was_training = model.training
     try:
@@ -698,12 +710,12 @@ def evaluate_grpo(
             )
 
             advantages, reward_metrics = _rollout_rewards(
-                batch,
-                all_completion_texts,
-                batch_indices,
-                reward_funcs,
-                reward_weights,
-                advantage_epsilon,
+                batch=batch,
+                texts=all_completion_texts,
+                indices=batch_indices,
+                reward_funcs=reward_funcs,
+                reward_weights=reward_weights,
+                advantage_epsilon=advantage_epsilon,
             )
 
             if loss_fn is grpo_loss:
@@ -877,6 +889,8 @@ def train_grpo(
     grad_accum_steps = args.gradient_accumulation_steps
     if grad_accum_steps < 1:
         raise ValueError("gradient_accumulation_steps must be at least 1")
+    # Fail before resuming or generating rather than after the first rollout.
+    _check_advantage_epsilon(args.advantage_epsilon)
 
     progress = resume_training(args, model, optimizer)
     state = [model.state, optimizer.state, mx.random.state]
@@ -1057,12 +1071,12 @@ def train_grpo(
         )
 
         advantages, reward_metrics = _rollout_rewards(
-            batch,
-            all_completion_texts,
-            batch_indices,
-            reward_funcs,
-            args.reward_weights,
-            args.advantage_epsilon,
+            batch=batch,
+            texts=all_completion_texts,
+            indices=batch_indices,
+            reward_funcs=reward_funcs,
+            reward_weights=args.reward_weights,
+            advantage_epsilon=args.advantage_epsilon,
         )
 
         lvalue, toks, metrics, grad_accum = step(

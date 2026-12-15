@@ -1,5 +1,6 @@
 """Numerical and rollout regressions for the GRPO trainer."""
 
+import inspect
 import tempfile
 import unittest
 from pathlib import Path
@@ -682,6 +683,59 @@ class GRPOLifecycleTest(unittest.TestCase):
                 advantage_epsilon=1e-6,
             )
         self.assertEqual(seen, [1e-8, 1e-6])
+
+    def test_training_rejects_a_bad_advantage_epsilon_before_generating(self):
+        calls = []
+
+        def generate(**kwargs):
+            calls.append(kwargs)
+            return [mx.array([0]), mx.array([1])], ["a", "b"], [0, 0]
+
+        def batches(**kwargs):
+            while True:
+                yield ([[0]], [[]], ["0"], ["answer"], None)
+
+        for epsilon in (0.0, -1e-8, float("nan")):
+            with self.subTest(epsilon=epsilon):
+                with tempfile.TemporaryDirectory() as directory, patch.object(
+                    grpo, "generate_grpo", generate
+                ):
+                    args = grpo.GRPOTrainingArgs(
+                        iters=1,
+                        batch_size=1,
+                        group_size=2,
+                        steps_per_report=1,
+                        steps_per_save=10,
+                        beta=0,
+                        advantage_epsilon=epsilon,
+                        adapter_file=Path(directory) / "adapter.safetensors",
+                    )
+                    with self.assertRaisesRegex(ValueError, "advantage_epsilon"):
+                        grpo.train_grpo(
+                            TableModel(),
+                            None,
+                            None,
+                            optim.SGD(learning_rate=0.01),
+                            [],
+                            reward_funcs=[lambda **kwargs: [1.0, 3.0]],
+                            args=args,
+                            iterate_batches=batches,
+                        )
+        self.assertEqual(calls, [])
+
+    def test_default_advantage_epsilon_is_one_constant(self):
+        from mlx_lm_lora import train
+
+        default = grpo.DEFAULT_ADVANTAGE_EPSILON
+        self.assertEqual(grpo.GRPOTrainingArgs().advantage_epsilon, default)
+        self.assertEqual(train.CONFIG_DEFAULTS["advantage_epsilon"], default)
+        for function in (
+            grpo.calculate_rewards_and_advantages,
+            grpo._rollout_rewards,
+            grpo.evaluate_grpo,
+        ):
+            signature = inspect.signature(function)
+            self.assertEqual(signature.parameters["advantage_epsilon"].default, default)
 
     def test_cli_and_config_default_advantage_epsilon(self):
         from mlx_lm_lora import train
