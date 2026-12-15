@@ -80,6 +80,16 @@ class GRPOTrainingArgs(SFTTrainingArgs):
             "help": "Weights for each reward function. Must match the number of reward functions. If `None`, all rewards are weighted equally with weight `1.0`."
         },
     )
+    non_stop_penalty: Optional[float] = field(
+        default=None,
+        metadata={
+            "help": (
+                "If set, the reward of every completion that did not stop (no EOS "
+                "or answer delimiter before max_completion_length) is replaced by "
+                "this value, as open-instruct's --non_stop_penalty does."
+            )
+        },
+    )
     importance_sampling_level: str = field(
         default="token",
         metadata={
@@ -198,8 +208,13 @@ def generate_grpo(
     top_p: float,
     top_k: int,
     min_p: float,
+    return_finish_reasons: bool = False,
 ):
     """Generate exact sampled token IDs, keeping decode/encode out of training.
+
+    With ``return_finish_reasons`` a fourth list is returned: ``"stop"`` for a
+    completion that ended on EOS or the answer delimiter, otherwise the
+    generator's reason (``"length"`` when it reached ``max_tokens``).
 
     ``end_token`` stops a completion when it appears in the decoded text, not only
     when the model emits its standalone tokenization: in context, a delimiter such
@@ -223,7 +238,7 @@ def generate_grpo(
     was_training = model.training
     model.eval()
     try:
-        completions, texts, batch_indices = [], [], []
+        completions, texts, batch_indices, finish_reasons = [], [], [], []
         for start in range(0, len(prompt_tokens), batch_size):
             indices = [
                 idx
@@ -276,6 +291,7 @@ def generate_grpo(
                     all_tokens=histories,
                 )
                 tokens = {uid: [] for uid in uids}
+                finished = {}
                 stopped_on_text = set()
                 while responses := generator.next_generated():
                     newly_stopped = []
@@ -288,9 +304,12 @@ def generate_grpo(
                             tokens[response.uid][-end_window:]
                         ):
                             stopped_on_text.add(response.uid)
+                            finished[response.uid] = "stop"
                             # A finished stream (EOS or length) is already gone.
                             if getattr(response, "finish_reason", None) is None:
                                 newly_stopped.append(response.uid)
+                        elif getattr(response, "finish_reason", None) is not None:
+                            finished[response.uid] = response.finish_reason
                     if newly_stopped:
                         generator.remove(newly_stopped)
                 for uid in uids:
@@ -306,9 +325,12 @@ def generate_grpo(
                         # The completing token may carry text past the delimiter.
                         text = text[: cut + len(end_token)]
                     texts.append(text)
+                    finish_reasons.append(finished.get(uid))
                 batch_indices.extend(indices)
             finally:
                 generator.close()
+        if return_finish_reasons:
+            return completions, texts, batch_indices, finish_reasons
         return completions, texts, batch_indices
     finally:
         model.train(was_training)
@@ -323,12 +345,18 @@ def calculate_rewards_and_advantages(
     batch_indices: List[int],
     unique_prompt_indices: List[int],
     reward_weights: Optional[List[float]] = None,
+    finish_reasons: Optional[List[Optional[str]]] = None,
+    non_stop_penalty: Optional[float] = None,
 ):
     """Evaluate each reward once and normalize groups on the CPU.
 
     Reward callbacks already return Python values. NumPy avoids building a GPU
     graph of scalar updates, repeated searches, and synchronizations for them.
     None/NaN denotes an inapplicable reward; infinities are errors.
+
+    With ``non_stop_penalty``, the weighted reward of each completion whose
+    finish reason is not ``"stop"`` is replaced by that value before group
+    normalization (open-instruct ``ground_truth_utils.py``, ``non_stop_penalty``).
     """
     if not reward_funcs or not all_completion_texts:
         raise ValueError("At least one reward function and completion are required.")
@@ -342,6 +370,13 @@ def calculate_rewards_and_advantages(
     )
     if not np.isfinite(weights).all():
         raise ValueError("Reward weights must be finite.")
+    if non_stop_penalty is not None:
+        if not np.isfinite(non_stop_penalty):
+            raise ValueError("non_stop_penalty must be finite.")
+        if finish_reasons is None:
+            raise ValueError("non_stop_penalty requires finish_reasons.")
+    if finish_reasons is not None and len(finish_reasons) != len(all_completion_texts):
+        raise ValueError("finish_reasons must have one entry per completion.")
     columns, metrics = [], {}
     for reward_func in reward_funcs:
         raw = reward_func(
@@ -376,6 +411,11 @@ def calculate_rewards_and_advantages(
     rewards = (np.nan_to_num(rewards, nan=0.0) * weights).sum(axis=1)
     if not np.isfinite(rewards).all():
         raise ValueError("Weighted rewards must be finite.")
+    if finish_reasons is not None:
+        stopped = np.asarray([reason == "stop" for reason in finish_reasons])
+        metrics["non_stop_ratio"] = float(1.0 - stopped.mean())
+        if non_stop_penalty is not None:
+            rewards = np.where(stopped, rewards, float(non_stop_penalty))
     groups = {idx: [] for idx in unique_prompt_indices}
     if len(batch_indices) != len(rewards):
         raise ValueError("batch_indices must match the number of rewards.")
@@ -407,7 +447,15 @@ def calculate_rewards_and_advantages(
     }
 
 
-def _rollout_rewards(batch, texts, indices, reward_funcs, reward_weights):
+def _rollout_rewards(
+    batch,
+    texts,
+    indices,
+    reward_funcs,
+    reward_weights,
+    finish_reasons=None,
+    non_stop_penalty=None,
+):
     _, _, prompts, answers, types = batch
     return calculate_rewards_and_advantages(
         reward_funcs=reward_funcs,
@@ -418,6 +466,8 @@ def _rollout_rewards(batch, texts, indices, reward_funcs, reward_weights):
         batch_indices=indices,
         unique_prompt_indices=sorted(set(indices)),
         reward_weights=reward_weights,
+        finish_reasons=finish_reasons,
+        non_stop_penalty=non_stop_penalty,
     )
 
 
@@ -674,6 +724,7 @@ def evaluate_grpo(
     grpo_loss_type: str = "grpo",
     importance_sampling_level: str = "token",
     end_answer_token: str = "</answer>",
+    non_stop_penalty: Optional[float] = None,
 ):
     was_training = model.training
     try:
@@ -696,7 +747,7 @@ def evaluate_grpo(
         ):
             prompt_tokens, answer_tokens, prompt_text, answer_text, type_info = batch
 
-            all_completions, all_completion_texts, batch_indices = generate_grpo(
+            generated = generate_grpo(
                 model=model,
                 tokenizer=tokenizer,
                 prompt_tokens=prompt_tokens,
@@ -708,10 +759,24 @@ def evaluate_grpo(
                 top_p=top_p,
                 top_k=top_k,
                 min_p=min_p,
+                # Only requested when needed, so custom generators keep working.
+                **(
+                    {"return_finish_reasons": True}
+                    if non_stop_penalty is not None
+                    else {}
+                ),
             )
+            all_completions, all_completion_texts, batch_indices = generated[:3]
+            finish_reasons = generated[3] if non_stop_penalty is not None else None
 
             advantages, reward_metrics = _rollout_rewards(
-                batch, all_completion_texts, batch_indices, reward_funcs, reward_weights
+                batch,
+                all_completion_texts,
+                batch_indices,
+                reward_funcs,
+                reward_weights,
+                finish_reasons,
+                non_stop_penalty,
             )
 
             if loss_fn is grpo_loss:
@@ -976,6 +1041,9 @@ def train_grpo(
         "clip_ratio_total": 0,
     }
     grad_accum = progress.grad_accum
+    penalize_non_stop = args.non_stop_penalty is not None
+    if penalize_non_stop:
+        accumulated_metrics["non_stop_ratio"] = 0
     for reward_func in reward_funcs:
         func_name = reward_func.__name__
         accumulated_metrics[f"{func_name}_mean"] = 0
@@ -1025,6 +1093,7 @@ def train_grpo(
                 iterate_batches=iterate_batches,
                 grpo_loss_type=args.grpo_loss_type,
                 end_answer_token=end_answer_token,
+                non_stop_penalty=args.non_stop_penalty,
                 temperature=args.temperature,
                 top_p=args.top_p,
                 top_k=args.top_k,
@@ -1049,7 +1118,7 @@ def train_grpo(
 
         prompt_tokens, answer_tokens, prompt_text, answer_text, type_info = batch
 
-        all_completions, all_completion_texts, batch_indices = generate_grpo(
+        generated = generate_grpo(
             model=model,
             tokenizer=tokenizer,
             prompt_tokens=prompt_tokens,
@@ -1061,7 +1130,11 @@ def train_grpo(
             top_p=args.top_p,
             top_k=args.top_k,
             min_p=args.min_p,
+            # Only requested when needed, so custom generators keep working.
+            **({"return_finish_reasons": True} if penalize_non_stop else {}),
         )
+        all_completions, all_completion_texts, batch_indices = generated[:3]
+        finish_reasons = generated[3] if penalize_non_stop else None
 
         advantages, reward_metrics = _rollout_rewards(
             batch,
@@ -1069,6 +1142,8 @@ def train_grpo(
             batch_indices,
             reward_funcs,
             args.reward_weights,
+            finish_reasons,
+            args.non_stop_penalty,
         )
 
         lvalue, toks, metrics, grad_accum = step(

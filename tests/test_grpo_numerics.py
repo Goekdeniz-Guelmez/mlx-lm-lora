@@ -336,6 +336,53 @@ class GRPORewardsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one reward per completion"):
             self.calculate([reward])
 
+    def test_non_stop_penalty_replaces_rewards_of_unfinished_completions(self):
+        def reward(prompts, completions, answer, types=None):
+            return [10.0, 10.0, 0.0, 10.0]
+
+        common = (
+            ["p"] * 4,
+            ["a", "b", "c", "d"],
+            ["x"] * 4,
+            [None] * 4,
+            [0, 0, 0, 0],
+            [0],
+        )
+        reasons = ["stop", "length", "stop", None]
+        advantages, metrics = grpo.calculate_rewards_and_advantages(
+            [reward], *common, finish_reasons=reasons, non_stop_penalty=-1.0
+        )
+        # Rewards become [10, -1, 0, -1] before group normalization.
+        expected = np.array([10.0, -1.0, 0.0, -1.0])
+        expected = (expected - expected.mean()) / (expected.std() + 1e-4)
+        np.testing.assert_allclose(np.array(advantages), expected, rtol=1e-6)
+        self.assertAlmostEqual(metrics["non_stop_ratio"].item(), 0.5)
+        self.assertAlmostEqual(metrics["total_rewards_mean"].item(), 2.0)
+
+        # Finish reasons alone only report the ratio; rewards are untouched.
+        unpenalized, metrics = grpo.calculate_rewards_and_advantages(
+            [reward], *common, finish_reasons=reasons
+        )
+        self.assertAlmostEqual(metrics["total_rewards_mean"].item(), 7.5)
+        self.assertAlmostEqual(metrics["non_stop_ratio"].item(), 0.5)
+
+    def test_non_stop_penalty_rejects_inconsistent_configuration(self):
+        def reward(prompts, completions, answer, types=None):
+            return [1.0, 2.0]
+
+        common = (["p", "p"], ["a", "b"], ["x", "x"], [None, None], [0, 0], [0])
+        cases = (
+            ({"non_stop_penalty": 0.0}, "requires finish_reasons"),
+            (
+                {"finish_reasons": ["stop", "stop"], "non_stop_penalty": float("nan")},
+                "must be finite",
+            ),
+            ({"finish_reasons": ["stop"]}, "one entry per completion"),
+        )
+        for kwargs, message in cases:
+            with self.assertRaisesRegex(ValueError, message):
+                grpo.calculate_rewards_and_advantages([reward], *common, **kwargs)
+
 
 class GRPOLifecycleTest(unittest.TestCase):
     def test_evaluation_bounds_scoring_batch_size(self):
@@ -661,6 +708,131 @@ class GRPOLifecycleTest(unittest.TestCase):
         self.assertEqual(tokens, [[5, 6, 7]])
         self.assertEqual(texts, ["Answer: 4 </answer> trailing"])
         self.assertEqual(removed, [])
+
+    def _generation_with_reasons(self, scripts):
+        """generate_grpo over uids whose (token, finish_reason) steps are scripted."""
+
+        class Tokenizer:
+            eos_token_ids = {2}
+
+            def encode(self, text, add_special_tokens=False):
+                return [9]
+
+            def decode(self, tokens):
+                pieces = {1: "x", 2: "", 5: "</", 6: "answer>"}
+                return "".join(pieces[t] for t in tokens)
+
+        class Generator:
+            def __init__(self, model, **kwargs):
+                self.steps = {uid: list(steps) for uid, steps in scripts.items()}
+
+            def insert(self, prompts, max_tokens, *, caches=None, all_tokens=None):
+                return list(self.steps)
+
+            def next_generated(self):
+                out = []
+                for uid, steps in self.steps.items():
+                    if steps:
+                        token, reason = steps.pop(0)
+                        out.append(
+                            SimpleNamespace(uid=uid, token=token, finish_reason=reason)
+                        )
+                return out
+
+            def remove(self, uids):
+                for uid in uids:
+                    self.steps[uid] = []
+
+            def close(self):
+                pass
+
+        with patch.object(grpo, "BatchGenerator", Generator):
+            return grpo.generate_grpo(
+                TableModel(),
+                Tokenizer(),
+                [[1]],
+                8,
+                len(scripts),
+                1,
+                "</answer>",
+                0.8,
+                1.0,
+                0,
+                0.0,
+                return_finish_reasons=True,
+            )
+
+    def test_generation_reports_finish_reasons(self):
+        tokens, texts, indices, reasons = self._generation_with_reasons(
+            {
+                10: [(1, None), (2, "stop")],  # EOS
+                11: [(5, None), (6, None), (1, None)],  # split delimiter
+                12: [(1, None), (1, "length")],  # ran out of tokens
+            }
+        )
+        self.assertEqual(reasons, ["stop", "stop", "length"])
+        self.assertEqual([t.tolist() for t in tokens], [[1, 2], [5, 6], [1, 1]])
+
+    def test_training_penalizes_non_stop_completions_only_when_enabled(self):
+        calls, seen = [], []
+        real = grpo.calculate_rewards_and_advantages
+
+        def recording(*args, **kwargs):
+            seen.append(kwargs)
+            return real(*args, **kwargs)
+
+        def generate(**kwargs):
+            calls.append(kwargs)
+            out = ([mx.array([0]), mx.array([1])], ["a", "b"], [0, 0])
+            return (
+                out + (["stop", "length"],)
+                if kwargs.get("return_finish_reasons")
+                else out
+            )
+
+        def reward(**kwargs):
+            return [1.0, 3.0]
+
+        def batches(**kwargs):
+            while True:
+                yield ([[0]], [[]], ["0"], ["answer"], None)
+
+        for penalty in (None, -5.0):
+            with tempfile.TemporaryDirectory() as directory, patch.object(
+                grpo, "generate_grpo", generate
+            ), patch.object(grpo, "calculate_rewards_and_advantages", recording):
+                args = grpo.GRPOTrainingArgs(
+                    iters=1,
+                    batch_size=1,
+                    group_size=2,
+                    steps_per_report=1,
+                    steps_per_save=10,
+                    beta=0,
+                    non_stop_penalty=penalty,
+                    adapter_file=Path(directory) / "adapter.safetensors",
+                )
+                grpo.train_grpo(
+                    TableModel(),
+                    None,
+                    None,
+                    optim.SGD(learning_rate=0.01),
+                    [],
+                    reward_funcs=[reward],
+                    args=args,
+                    iterate_batches=batches,
+                )
+        self.assertNotIn("return_finish_reasons", calls[0])
+        self.assertIsNone(seen[0]["non_stop_penalty"])
+        self.assertIs(calls[1]["return_finish_reasons"], True)
+        self.assertEqual(seen[1]["finish_reasons"], ["stop", "length"])
+        self.assertEqual(seen[1]["non_stop_penalty"], -5.0)
+
+    def test_cli_and_config_default_non_stop_penalty(self):
+        from mlx_lm_lora import train
+
+        self.assertIsNone(train.CONFIG_DEFAULTS["non_stop_penalty"])
+        parsed = train.build_parser().parse_args(["--non-stop-penalty", "0.0"])
+        self.assertEqual(parsed.non_stop_penalty, 0.0)
 
 
 if __name__ == "__main__":

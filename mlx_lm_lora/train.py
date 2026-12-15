@@ -155,6 +155,7 @@ CONFIG_DEFAULTS = {
     "reward_functions_file": None,
     "grpo_loss_type": "grpo",
     "importance_sampling_level": "token",
+    "non_stop_penalty": None,
     "klpo_route": "token",
     "klpo_kl_estimator": "mc",
     "klpo_mc_samples": 128,
@@ -568,6 +569,15 @@ def build_parser():
         choices=["token", "sequence"],
         default="token",
         help="Level of importance sampling to use (default: token).",
+    )
+    parser.add_argument(
+        "--non-stop-penalty",
+        type=float,
+        help=(
+            "GRPO: replace the reward of completions that reach "
+            "--max-completion-length without stopping with this value."
+        ),
+        default=None,
     )
     parser.add_argument(
         "--klpo-route",
@@ -1012,6 +1022,7 @@ def train_model(
                 ),
                 importance_sampling_level=args.importance_sampling_level,
                 grpo_loss_type=args.grpo_loss_type,
+                non_stop_penalty=args.non_stop_penalty,
             ),
             training_callback=training_callback,
         )
@@ -1373,6 +1384,7 @@ def evaluate_model(
             iterate_batches=iterate_batches,
             grpo_loss_type=args.grpo_loss_type,
             end_answer_token=getattr(args, "end_answer_token", None),
+            non_stop_penalty=args.non_stop_penalty,
             temperature=args.temperature,
             top_p=getattr(args, "top_p", 1.0),
             top_k=getattr(args, "top_k", -1),
