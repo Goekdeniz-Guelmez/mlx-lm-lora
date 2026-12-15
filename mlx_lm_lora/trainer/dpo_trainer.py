@@ -600,6 +600,15 @@ def train_dpo(
                 it % grad_accum_steps == 0,
             )
 
+        # The compiled step applies the update before the loss is seen here, so
+        # stop at the first non-finite loss instead of training on NaNs; nothing
+        # from this step has been saved.
+        if not mx.isfinite(lvalue).item():
+            raise FloatingPointError(
+                f"Non-finite DPO loss at iteration {it}; training aborted "
+                "before saving."
+            )
+
         if it % grad_accum_steps == 0:
             opt_step += 1
             if (
