@@ -585,6 +585,83 @@ class GRPOLifecycleTest(unittest.TestCase):
         self.assertEqual(optimizer.step.item(), 2)
         self.assertTrue(mx.all(mx.isfinite(model.weight)).item())
 
+    def _scripted_generation(self, script, end_token):
+        """Run generate_grpo over a generator that emits ``script`` for one uid."""
+        pieces = {
+            5: "Answer: 4 </",
+            6: "answer>",
+            7: " trailing",
+            8: "</answer>\nmore",
+        }
+
+        class Tokenizer:
+            eos_token_ids = {2}
+
+            def encode(self, text, add_special_tokens=False):
+                # The standalone tokenization never appears in ``script``.
+                return [9]
+
+            def decode(self, tokens):
+                return "".join(pieces[t] for t in tokens)
+
+        class Generator:
+            removed = []
+
+            def __init__(self, model, **kwargs):
+                self.position = 0
+                self.active = True
+
+            def insert(self, prompts, max_tokens, *, caches=None, all_tokens=None):
+                return [10]
+
+            def next_generated(self):
+                if not self.active or self.position == len(script):
+                    return []
+                token = script[self.position]
+                self.position += 1
+                last = self.position == len(script)
+                return [
+                    SimpleNamespace(
+                        uid=10, token=token, finish_reason="length" if last else None
+                    )
+                ]
+
+            def remove(self, uids):
+                Generator.removed.extend(uids)
+                self.active = False
+
+            def close(self):
+                pass
+
+        with patch.object(grpo, "BatchGenerator", Generator):
+            tokens, texts, _ = grpo.generate_grpo(
+                TableModel(), Tokenizer(), [[1]], 8, 1, 1, end_token, 0.8, 1.0, 0, 0.0
+            )
+        return [t.tolist() for t in tokens], texts, Generator.removed
+
+    def test_end_token_split_across_tokens_stops_generation(self):
+        tokens, texts, removed = self._scripted_generation([5, 6, 7], "</answer>")
+        self.assertEqual(tokens, [[5, 6]])
+        self.assertEqual(texts, ["Answer: 4 </answer>"])
+        self.assertEqual(removed, [10])
+
+    def test_reward_text_ends_at_the_end_token(self):
+        tokens, texts, _ = self._scripted_generation([8, 7], "</answer>")
+        self.assertEqual(tokens, [[8]])
+        self.assertEqual(texts, ["</answer>"])
+
+    def test_end_token_on_the_last_allowed_token_is_still_cut(self):
+        tokens, texts, removed = self._scripted_generation([7, 8], "</answer>")
+        self.assertEqual(tokens, [[7, 8]])
+        self.assertEqual(texts, [" trailing</answer>"])
+        self.assertEqual(removed, [])  # the stream already finished on length
+
+    def test_without_end_token_generation_runs_to_the_limit(self):
+        tokens, texts, removed = self._scripted_generation([5, 6, 7], None)
+        self.assertEqual(tokens, [[5, 6, 7]])
+        self.assertEqual(texts, ["Answer: 4 </answer> trailing"])
+        self.assertEqual(removed, [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -199,7 +199,15 @@ def generate_grpo(
     top_k: int,
     min_p: float,
 ):
-    """Generate exact sampled token IDs, keeping decode/encode out of training."""
+    """Generate exact sampled token IDs, keeping decode/encode out of training.
+
+    ``end_token`` stops a completion when it appears in the decoded text, not only
+    when the model emits its standalone tokenization: in context, a delimiter such
+    as ``</answer>`` is often split differently (for example ``</`` + ``answer>``),
+    and a token-sequence match alone never fires for it. This matches how vLLM
+    applies stop strings. The completion keeps every sampled token through the one
+    that completes the delimiter; its reward text ends at the delimiter.
+    """
     if not prompt_tokens or min(max_tokens, group_size, batch_size) < 1:
         raise ValueError("Prompts and positive generation sizes are required.")
     sampler = make_sampler(temperature, top_p=top_p, min_p=min_p, top_k=top_k)
@@ -209,6 +217,9 @@ def generate_grpo(
         end_ids = tokenizer.encode(end_token, add_special_tokens=False)
         if end_ids and end_ids not in stop_tokens:
             stop_tokens.append(end_ids)
+    # A delimiter of n characters spans at most n tokens, unless tokens carry
+    # partial UTF-8 bytes; the margin covers those.
+    end_window = 2 * len(end_token) + 8 if end_token else 0
     was_training = model.training
     model.eval()
     try:
@@ -265,10 +276,23 @@ def generate_grpo(
                     all_tokens=histories,
                 )
                 tokens = {uid: [] for uid in uids}
+                stopped_on_text = set()
                 while responses := generator.next_generated():
+                    newly_stopped = []
                     for response in responses:
+                        if response.uid in stopped_on_text:
+                            continue
                         # Include the sampled stop token in the policy objective.
                         tokens[response.uid].append(response.token)
+                        if end_token and end_token in tokenizer.decode(
+                            tokens[response.uid][-end_window:]
+                        ):
+                            stopped_on_text.add(response.uid)
+                            # A finished stream (EOS or length) is already gone.
+                            if getattr(response, "finish_reason", None) is None:
+                                newly_stopped.append(response.uid)
+                    if newly_stopped:
+                        generator.remove(newly_stopped)
                 for uid in uids:
                     ids = tokens[uid]
                     completions.append(mx.array(ids, dtype=mx.int32))
@@ -276,7 +300,12 @@ def generate_grpo(
                     text_ids = (
                         ids[:-1] if ids and ids[-1] in tokenizer.eos_token_ids else ids
                     )
-                    texts.append(tokenizer.decode(text_ids))
+                    text = tokenizer.decode(text_ids)
+                    cut = text.find(end_token) if uid in stopped_on_text else -1
+                    if cut >= 0:
+                        # The completing token may carry text past the delimiter.
+                        text = text[: cut + len(end_token)]
+                    texts.append(text)
                 batch_indices.extend(indices)
             finally:
                 generator.close()

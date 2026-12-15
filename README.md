@@ -438,6 +438,11 @@ first completion token and any sampled stop token. Each rollout is used for one
 update; the fixed reference model is used only for the KL penalty. With
 `--beta 0`, reference scoring is skipped and the KL metric is zero.
 
+Generation stops at the answer delimiter (`end_answer_token` in the Python API,
+default `</answer>`) as soon as it appears in the decoded text, however the model
+happened to tokenize it, as vLLM stop strings do. The reward text ends at the
+delimiter; the scored tokens run through the one that completed it.
+
 Log probabilities and loss reductions use float32. The KL estimator is
 `expm1(log_ref - log_policy) - (log_ref - log_policy)`, with its log ratio capped
 above at 20 to prevent exponential overflow. `kl_clip_ratio` (shown as
