@@ -32,7 +32,12 @@ class DPOTrainingArgs(SFTTrainingArgs):
     )
     loss_type: str = field(
         default="sigmoid",
-        metadata={"help": "DPO loss type: 'sigmoid', 'hinge', 'ipo', or 'dpop'."},
+        metadata={
+            "help": (
+                "DPO loss type: 'sigmoid', 'hinge', 'ipo', 'dpop', or 'dpo_norm' "
+                "(sigmoid on mean per-token log-probs, open-instruct's default)."
+            )
+        },
     )
     delta: float = field(
         default=50.0, metadata={"help": "Delta parameter for DPOP loss type."}
@@ -51,9 +56,15 @@ def get_token_scores(model, x, mask, cache=None):
     return -nn.losses.cross_entropy(logits, targets) * mask[:, 1:]
 
 
+#: Loss types that score a sequence by its mean, not summed, token log-prob.
+MEAN_SCORE_LOSS_TYPES = ("ipo", "dpo_norm")
+
+
 def compute_score(scores, mask, loss_type):
     token_count = mx.maximum(mask[:, 1:].sum(-1), 1)
-    return scores.sum(-1) / token_count if loss_type == "ipo" else scores.sum(-1)
+    if loss_type in MEAN_SCORE_LOSS_TYPES:
+        return scores.sum(-1) / token_count
+    return scores.sum(-1)
 
 
 def dpo_loss(
@@ -73,7 +84,8 @@ def dpo_loss(
     )
 
     # Loss calculation
-    if loss_type == "sigmoid":
+    if loss_type in ("sigmoid", "dpo_norm"):
+        # dpo_norm differs only in its inputs: compute_score averages them.
         losses = -nn.log_sigmoid(beta * logits)
     elif loss_type == "hinge":
         losses = nn.relu(1 - beta * logits)
@@ -415,7 +427,7 @@ def train_dpo(
         c_tokens_count = mx.maximum(chosen_masks[:, 1:].sum(-1), 1)
         r_tokens_count = mx.maximum(rejected_masks[:, 1:].sum(-1), 1)
 
-        if loss_type == "ipo":
+        if loss_type in MEAN_SCORE_LOSS_TYPES:
             c_score_arg = c_score / c_tokens_count
             r_score_arg = r_score / r_tokens_count
             c_ref_score_arg = c_ref_score / c_tokens_count
@@ -458,7 +470,7 @@ def train_dpo(
         w_c = g_c
         w_r = g_r
 
-        if loss_type == "ipo":
+        if loss_type in MEAN_SCORE_LOSS_TYPES:
             w_c = w_c / c_tokens_count
             w_r = w_r / r_tokens_count
 

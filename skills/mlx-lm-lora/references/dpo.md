@@ -2,7 +2,7 @@
 
 ## Data and settings
 
-Rows require `prompt`, `chosen`, `rejected` (optional `system`). A frozen reference defaults to the base model. Extra keys include `beta` (0.1), `dpo_cpo_loss_type` (sigmoid/hinge/ipo/dpop), `delta` (50) and optional `reference_model_path`.
+Rows require `prompt`, `chosen`, `rejected` (optional `system`). A frozen reference defaults to the base model. Extra keys include `beta` (0.1), `dpo_cpo_loss_type` (sigmoid/hinge/ipo/dpop, or dpo_norm: sigmoid on mean per-token log-probs), `delta` (50) and optional `reference_model_path`.
 
 ## MCP example
 

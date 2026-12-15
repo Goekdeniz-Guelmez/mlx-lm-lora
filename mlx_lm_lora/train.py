@@ -455,8 +455,11 @@ def build_parser():
     parser.add_argument(
         "--dpo-cpo-loss-type",
         type=str,
-        help="DPO loss type: 'sigmoid', 'hinge', 'ipo', or 'dpop'.",
-        choices=["sigmoid", "hinge", "ipo", "dpop"],
+        help=(
+            "DPO loss type: 'sigmoid', 'hinge', 'ipo', 'dpop', or 'dpo_norm' "
+            "(--train-mode dpo only)."
+        ),
+        choices=["sigmoid", "hinge", "ipo", "dpop", "dpo_norm"],
         default="sigmoid",
     )
     parser.add_argument(
@@ -1560,6 +1563,11 @@ def main(args=None):
     for k, v in CONFIG_DEFAULTS.items():
         if getattr(args, k, None) is None:
             setattr(args, k, v)
+
+    if args.dpo_cpo_loss_type == "dpo_norm" and args.train_mode != "dpo":
+        raise ValueError(
+            "--dpo-cpo-loss-type dpo_norm is only implemented for --train-mode dpo."
+        )
 
     group = init_distributed(args.distributed_backend)
     silence_worker_stdout()
