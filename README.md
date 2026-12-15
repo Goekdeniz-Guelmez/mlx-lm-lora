@@ -447,7 +447,9 @@ gradients abort the update before changing optimizer state.
 
 `grpo` averages each completion's token loss before averaging completions;
 `bnpo` divides by the total valid token count; `dr_grpo` divides by the number of
-completions times the configured maximum completion length. Empty completions
+completions times the configured maximum completion length; `dapo` divides by the
+valid token count of the whole optimizer step, across gradient-accumulation steps
+and workers (with one micro-batch and one worker it equals `bnpo`). Empty completions
 contribute zero. Reward functions run once per rollout; unavailable rewards
 (`None`/NaN) have zero coverage and zero summary statistics when entirely absent,
 while infinite rewards and completions with no valid rewards are rejected.

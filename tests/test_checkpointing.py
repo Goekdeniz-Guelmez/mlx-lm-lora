@@ -90,7 +90,10 @@ class CheckpointStateTest(unittest.TestCase):
 
     def test_pending_token_count_round_trips_and_is_optional(self):
         model, optimizer = nn.Linear(2, 1), optim.SGD(learning_rate=0.1)
-        gradients = {"weight": mx.ones_like(model.weight), "bias": mx.ones_like(model.bias)}
+        gradients = {
+            "weight": mx.ones_like(model.weight),
+            "bias": mx.ones_like(model.bias),
+        }
         with tempfile.TemporaryDirectory() as directory:
             save_training_state(
                 Path(directory) / "with",
@@ -248,13 +251,12 @@ class ResumeMatchesUninterruptedTrainingTest(unittest.TestCase):
                 batch_size=1,
                 group_size=2,
                 gradient_accumulation_steps=2,
-                grpo_loss_type="dapo",
                 beta=0,
                 steps_per_report=100,
                 steps_per_eval=100,
                 steps_per_save=3,
                 adapter_file=str(directory / "adapters.safetensors"),
-                **overrides,
+                **{"grpo_loss_type": "dapo", **overrides},
             )
 
         def run(model, args):
@@ -304,6 +306,34 @@ class ResumeMatchesUninterruptedTrainingTest(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "token count"):
                 run(model, make_args(root, iters=6, resume_checkpoint=root / "legacy"))
+
+    def test_grpo_refuses_a_dapo_mid_step_checkpoint_under_another_loss(self):
+        """Pending dapo gradients are token-loss sums; other losses expect means."""
+        make_args, run = self._grpo_dapo_run()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Iteration 3 of 4 is mid-accumulation, so it saves the token count.
+            run(_tiny_model(), make_args(root, iters=4))
+            checkpoint = checkpoint_dir(root / "adapters.safetensors", 3)
+            # The same checkpoint resumes under dapo.
+            (root / "dapo").mkdir()
+            run(
+                _tiny_model(),
+                make_args(root / "dapo", iters=6, resume_checkpoint=checkpoint),
+            )
+            for loss_type in ("grpo", "bnpo", "dr_grpo"):
+                (root / loss_type).mkdir()
+                with self.subTest(loss_type=loss_type):
+                    with self.assertRaisesRegex(ValueError, "would mis-scale"):
+                        run(
+                            _tiny_model(),
+                            make_args(
+                                root / loss_type,
+                                iters=6,
+                                grpo_loss_type=loss_type,
+                                resume_checkpoint=checkpoint,
+                            ),
+                        )
 
 
 if __name__ == "__main__":

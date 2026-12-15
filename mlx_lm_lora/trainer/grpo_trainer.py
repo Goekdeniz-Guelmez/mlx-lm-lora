@@ -871,6 +871,14 @@ def train_grpo(
             "token count, which grpo_loss_type='dapo' needs to normalize the "
             "step. Resume from a checkpoint saved at an optimizer-step boundary."
         )
+    if not dapo and progress.grad_accum is not None and progress.grad_accum_tokens:
+        raise ValueError(
+            "This checkpoint holds pending accumulated gradients from "
+            "grpo_loss_type='dapo' (token-loss sums, not means); resuming them "
+            f"with grpo_loss_type={args.grpo_loss_type!r} would mis-scale the "
+            "step. Resume with grpo_loss_type='dapo' or from a checkpoint saved "
+            "at an optimizer-step boundary."
+        )
     # Valid tokens behind the pending accumulated gradient on this rank.
     pending_tokens = [mx.array(progress.grad_accum_tokens or 0.0, mx.float32)]
     state = [model.state, optimizer.state, mx.random.state]
