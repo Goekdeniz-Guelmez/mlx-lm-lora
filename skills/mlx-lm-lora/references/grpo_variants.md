@@ -10,6 +10,7 @@ train_mode values such as gspo or dapo. See [GRPO](grpo.md) for the full call.
 | GSPO-style ratios | importance_sampling_level=sequence | Mean token log-ratio per completion before clipping |
 | Dr. GRPO | grpo_loss_type=dr_grpo | Sample count × configured completion cap denominator |
 | BNPO | grpo_loss_type=bnpo | Sum token losses and divide by the batch's total valid-token count |
+| DAPO token-level loss | grpo_loss_type=dapo | Sum token losses over the whole optimizer step (every gradient-accumulation step and worker) and divide by its total valid-token count; equals BNPO without accumulation |
 | DAPO-style dual clipping | epsilon plus epsilon_high | Asymmetric clipping; not the entire DAPO training recipe |
 
 ## Best practices per variant
@@ -23,6 +24,9 @@ train_mode values such as gspo or dapo. See [GRPO](grpo.md) for the full call.
 - BNPO: compare against GRPO with varied completion lengths: global token
   normalization weights long completions differently from a per-completion
   average. Keep length distributions and sampling settings comparable.
+- DAPO token-level loss: differs from BNPO only with gradient accumulation or
+  several workers, where BNPO averages per-step means. Resuming such a run
+  mid-accumulation needs a checkpoint written with this version or later.
 - DAPO-style: make the asymmetric upper/lower clips explicit and monitor KL
   and clipped ratios. A wider upper clip changes update behavior; it does
   not enable unrelated DAPO mechanisms.

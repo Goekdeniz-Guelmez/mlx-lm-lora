@@ -10,7 +10,7 @@ import numpy as np
 from mlx.utils import tree_flatten
 from mlx_lm.models import llama
 
-from mlx_lm_lora.trainer import dsla_trainer, sft_trainer
+from mlx_lm_lora.trainer import dsla_trainer, grpo_trainer, sft_trainer
 from mlx_lm_lora.trainer.checkpointing import (
     FINAL_CHECKPOINT_NAME,
     TrainingProgress,
@@ -87,6 +87,34 @@ class CheckpointStateTest(unittest.TestCase):
         self.assertTrue(mx.array_equal(progress.grad_accum["bias"], gradients["bias"]))
         for name, value in _weights(model).items():
             self.assertTrue(mx.array_equal(value, saved_weights[name]).item())
+
+    def test_pending_token_count_round_trips_and_is_optional(self):
+        model, optimizer = nn.Linear(2, 1), optim.SGD(learning_rate=0.1)
+        gradients = {"weight": mx.ones_like(model.weight), "bias": mx.ones_like(model.bias)}
+        with tempfile.TemporaryDirectory() as directory:
+            save_training_state(
+                Path(directory) / "with",
+                model=model,
+                optimizer=optimizer,
+                iteration=3,
+                grad_accum=gradients,
+                grad_accum_tokens=17.0,
+            )
+            save_training_state(
+                Path(directory) / "without",
+                model=model,
+                optimizer=optimizer,
+                iteration=3,
+                grad_accum=gradients,
+            )
+            with_tokens = load_training_state(
+                Path(directory) / "with", model=model, optimizer=optimizer
+            )
+            without = load_training_state(
+                Path(directory) / "without", model=model, optimizer=optimizer
+            )
+        self.assertEqual(with_tokens.grad_accum_tokens, 17.0)
+        self.assertIsNone(without.grad_accum_tokens)
 
     def test_incomplete_or_foreign_checkpoints_are_rejected(self):
         model, optimizer = nn.Linear(2, 1), optim.SGD(learning_rate=0.1)
@@ -195,6 +223,87 @@ class ResumeMatchesUninterruptedTrainingTest(unittest.TestCase):
             dsla_trainer.train_dsla(model, optim.Adam(1e-2), dataset, None, args)
 
         self._assert_resume_matches(make_args, run)
+
+    def _grpo_dapo_run(self):
+        """GRPO with dapo, rollouts drawn from numpy RNG (restored on resume)."""
+
+        def generate(**kwargs):
+            # Lengths vary across micro-steps so dapo differs from bnpo.
+            lengths = np.random.randint(1, 4, size=2)
+            completions = [
+                mx.array(np.random.randint(0, 16, size=int(n)), dtype=mx.int32)
+                for n in lengths
+            ]
+            return completions, [str(int(n)) for n in lengths], [0, 0]
+
+        def reward(prompts, completions, answer, types=None):
+            return [float(text) for text in completions]
+
+        def batches(**kwargs):
+            while True:
+                yield ([[1, 2]], [[]], ["p"], ["a"], None)
+
+        def make_args(directory, **overrides):
+            return grpo_trainer.GRPOTrainingArgs(
+                batch_size=1,
+                group_size=2,
+                gradient_accumulation_steps=2,
+                grpo_loss_type="dapo",
+                beta=0,
+                steps_per_report=100,
+                steps_per_eval=100,
+                steps_per_save=3,
+                adapter_file=str(directory / "adapters.safetensors"),
+                **overrides,
+            )
+
+        def run(model, args):
+            from unittest.mock import patch
+
+            with patch.object(grpo_trainer, "generate_grpo", generate):
+                grpo_trainer.train_grpo(
+                    model,
+                    None,
+                    None,
+                    optim.AdamW(1e-2),
+                    [],
+                    reward_funcs=[reward],
+                    args=args,
+                    iterate_batches=batches,
+                )
+
+        return make_args, run
+
+    def test_grpo_dapo_resumes_its_pending_token_count(self):
+        make_args, run = self._grpo_dapo_run()
+        self._assert_resume_matches(make_args, run)
+        with tempfile.TemporaryDirectory() as directory:
+            # Iteration 3 of 4 is mid-accumulation (the last iteration flushes).
+            run(_tiny_model(), make_args(Path(directory), iters=4))
+            checkpoint = checkpoint_dir(Path(directory) / "adapters.safetensors", 3)
+            rank = mx.load(str(checkpoint / "rank_00000.safetensors"))
+            self.assertGreater(rank["grad_accum_tokens"].item(), 0)
+
+    def test_grpo_dapo_refuses_a_mid_step_checkpoint_without_token_count(self):
+        make_args, run = self._grpo_dapo_run()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model = _tiny_model()
+            gradients = {
+                name: mx.zeros_like(value)
+                for name, value in tree_flatten(model.trainable_parameters())
+            }
+            from mlx.utils import tree_unflatten
+
+            save_training_state(
+                root / "legacy",
+                model=model,
+                optimizer=optim.AdamW(1e-2),
+                iteration=3,
+                grad_accum=tree_unflatten(list(gradients.items())),
+            )
+            with self.assertRaisesRegex(ValueError, "token count"):
+                run(model, make_args(root, iters=6, resume_checkpoint=root / "legacy"))
 
 
 if __name__ == "__main__":

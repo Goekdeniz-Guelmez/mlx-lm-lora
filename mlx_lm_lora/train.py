@@ -552,8 +552,8 @@ def build_parser():
     parser.add_argument(
         "--grpo-loss-type",
         type=str,
-        help="GRPO loss type: 'grpo', 'bnpo', or 'dr_grpo'.",
-        choices=["grpo", "bnpo", "dr_grpo"],
+        help="GRPO loss type: 'grpo', 'bnpo', 'dr_grpo', or 'dapo'.",
+        choices=["grpo", "bnpo", "dr_grpo", "dapo"],
         default="grpo",
     )
     parser.add_argument(

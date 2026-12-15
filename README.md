@@ -431,7 +431,7 @@ mlx_lm_lora.train \
 - `--reward-functions`: Comma-separated reward function names
 - `--reward-functions-file`: Path to custom reward functions file
 - `--reward-weights`: JSON list of weights for each reward function
-- `--grpo-loss-type`: Loss variant - `grpo`, `bnpo`, or `dr_grpo`
+- `--grpo-loss-type`: Loss variant - `grpo`, `bnpo`, `dr_grpo`, or `dapo` (DAPO's token-level loss: one mean over every valid token in the optimizer step, across gradient-accumulation steps and workers)
 
 GRPO scores the exact sampled tokens with their prompt context, including the
 first completion token and any sampled stop token. Each rollout is used for one
@@ -1006,7 +1006,7 @@ store optimizer moments, so for large full fine-tunes pass
 --reward-functions "func1,func2"  # Comma-separated reward functions
 --reward-functions-file <path>    # Custom reward functions file
 --reward-weights "[0.5, 0.5]"    # JSON list of reward weights
---grpo-loss-type grpo             # grpo, bnpo, dr_grpo
+--grpo-loss-type grpo             # grpo, bnpo, dr_grpo, dapo
 ```
 
 **GSPO (GRPO + Importance Sampling):**

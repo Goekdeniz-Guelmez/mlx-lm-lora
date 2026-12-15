@@ -71,7 +71,12 @@ class GRPOTrainingArgs(SFTTrainingArgs):
     grpo_loss_type: str = field(
         default="grpo",
         metadata={
-            "help": "Type of loss to use for GRPO. Supported: 'grpo', 'bnpo', 'dr_grpo'."
+            "help": (
+                "Type of loss to use for GRPO. Supported: 'grpo', 'bnpo', "
+                "'dr_grpo', 'dapo'. 'dapo' divides the summed token losses by "
+                "the valid-token count of the whole optimizer step: every "
+                "gradient-accumulation step and every worker."
+            )
         },
     )
     reward_weights: Optional[List[float]] = field(
@@ -434,7 +439,8 @@ def _grpo_objective(
     token_loss = mx.where(mask, per_token_loss, 0).sum(axis=1)
     if grpo_loss_type == "grpo":
         loss = (token_loss / mx.maximum(counts, 1)).mean()
-    elif grpo_loss_type == "bnpo":
+    elif grpo_loss_type in ("bnpo", "dapo"):
+        # "dapo" is bnpo per microbatch; train_grpo re-normalizes the step.
         loss = token_loss.sum() / safe_total
     elif grpo_loss_type == "dr_grpo":
         loss = token_loss.sum() / (logps.shape[0] * max_tokens)
@@ -764,7 +770,7 @@ def _grpo_microbatches(compute, model, chunk_size, *, with_grad=False, **kwargs)
         token_weight = sum(c.size for c in completions[start:stop]) / max(
             token_count, 1
         )
-        weight = token_weight if loss_type == "bnpo" else row_weight
+        weight = token_weight if loss_type in ("bnpo", "dapo") else row_weight
         result = compute(
             model,
             completions=completions[start:stop],
@@ -858,6 +864,15 @@ def train_grpo(
         raise ValueError("gradient_accumulation_steps must be at least 1")
 
     progress = resume_training(args, model, optimizer)
+    dapo = args.grpo_loss_type == "dapo"
+    if dapo and progress.grad_accum is not None and progress.grad_accum_tokens is None:
+        raise ValueError(
+            "This checkpoint holds pending accumulated gradients but not their "
+            "token count, which grpo_loss_type='dapo' needs to normalize the "
+            "step. Resume from a checkpoint saved at an optimizer-step boundary."
+        )
+    # Valid tokens behind the pending accumulated gradient on this rank.
+    pending_tokens = [mx.array(progress.grad_accum_tokens or 0.0, mx.float32)]
     state = [model.state, optimizer.state, mx.random.state]
 
     def step(
@@ -900,6 +915,11 @@ def train_grpo(
         del all_completions, all_completion_texts, batch_indices
         del advantages, reward_metrics
 
+        if dapo:
+            # Undo this microbatch's token mean: accumulate token-loss sums.
+            grad = tree_map(lambda g: g * toks, grad)
+            pending_tokens[0] = pending_tokens[0] + toks
+
         if prev_grad is not None:
             grad = tree_map(lambda x, y: x + y, grad, prev_grad)
 
@@ -915,7 +935,13 @@ def train_grpo(
 
         if do_update:
             grad = average_gradients(grad)
-            if grad_accum_steps > 1:
+            if dapo:
+                # average_gradients divides the summed gradients by world size.
+                total = mx.distributed.all_sum(pending_tokens[0], stream=mx.cpu)
+                scale = world_size / mx.maximum(total, 1)
+                grad = tree_map(lambda x: x * scale, grad)
+                pending_tokens[0] = mx.array(0.0, mx.float32)
+            elif grad_accum_steps > 1:
                 grad = tree_map(lambda x: x / accumulation_count, grad)
             optimizer.update(model, grad)
             grad = None
@@ -1061,7 +1087,7 @@ def train_grpo(
             accumulated_metrics[k] += v
 
         _acc = [v for v in accumulated_metrics.values() if isinstance(v, mx.array)]
-        mx.eval(state, losses, n_tokens, grad_accum, *_acc)
+        mx.eval(state, losses, n_tokens, grad_accum, pending_tokens, *_acc)
 
         if it % args.steps_per_report == 0 or it == args.iters:
             stop = time.perf_counter()
@@ -1162,6 +1188,11 @@ def train_grpo(
                 optimizer=optimizer,
                 grad_accum=grad_accum,
                 trained_tokens=trained_tokens,
+                grad_accum_tokens=(
+                    pending_tokens[0].item()
+                    if dapo and grad_accum is not None
+                    else None
+                ),
             )
 
     save_checkpoint(
@@ -1172,4 +1203,7 @@ def train_grpo(
         grad_accum=grad_accum,
         trained_tokens=trained_tokens,
         final=True,
+        grad_accum_tokens=(
+            pending_tokens[0].item() if dapo and grad_accum is not None else None
+        ),
     )

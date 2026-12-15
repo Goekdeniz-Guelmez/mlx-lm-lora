@@ -585,6 +585,125 @@ class GRPOLifecycleTest(unittest.TestCase):
         self.assertEqual(optimizer.step.item(), 2)
         self.assertTrue(mx.all(mx.isfinite(model.weight)).item())
 
+    def _accumulated_update(self, loss_type, world=None, all_sum=None, average=None):
+        """Train two micro-steps (one update) and return the gradient applied."""
+        rollouts = iter(
+            [
+                [mx.array([0]), mx.array([1, 2])],
+                [mx.array([2, 0, 1]), mx.array([1])],
+            ]
+        )
+
+        def generate(**kwargs):
+            return next(rollouts), ["a", "b"], [0, 0]
+
+        def reward(**kwargs):
+            return [1.0, 3.0]
+
+        def batches(**kwargs):
+            for token in (0, 1):
+                yield ([[token]], [[]], [str(token)], ["answer"], None)
+
+        applied = []
+
+        class Recording(optim.SGD):
+            def update(self, model, gradients):
+                applied.append(gradients)
+                return super().update(model, gradients)
+
+        patches = [patch.object(grpo, "generate_grpo", generate)]
+        if world is not None:
+            patches += [
+                patch.object(grpo.mx.distributed, "init", return_value=world),
+                patch.object(grpo.mx.distributed, "all_sum", all_sum),
+                patch.object(grpo, "average_gradients", average),
+            ]
+        with tempfile.TemporaryDirectory() as directory:
+            for item in patches:
+                item.start()
+            try:
+                args = grpo.GRPOTrainingArgs(
+                    iters=2,
+                    batch_size=1,
+                    group_size=2,
+                    gradient_accumulation_steps=2,
+                    steps_per_report=2,
+                    steps_per_save=10,
+                    beta=0,
+                    grpo_loss_type=loss_type,
+                    save_training_state=False,
+                    adapter_file=Path(directory) / "adapter.safetensors",
+                )
+                grpo.train_grpo(
+                    TableModel(),
+                    None,
+                    None,
+                    Recording(learning_rate=0.01),
+                    [],
+                    reward_funcs=[reward],
+                    args=args,
+                    iterate_batches=batches,
+                )
+            finally:
+                for item in reversed(patches):
+                    item.stop()
+        self.assertEqual(len(applied), 1)
+        return applied[0]["weight"]
+
+    def _single_token_mean_gradient(self):
+        """bnpo over both micro-steps at once: one mean over all 7 tokens."""
+        model = TableModel()
+        adv = 1.0 / (1.0 + 1e-4)  # rewards [1, 3] in each group
+
+        def loss(model):
+            value, _, _ = grpo.grpo_loss(
+                model,
+                None,
+                ([[0], [1]], None, None, None, None),
+                [mx.array([0]), mx.array([1, 2]), mx.array([2, 0, 1]), mx.array([1])],
+                batch_indices=[0, 0, 1, 1],
+                advantages=mx.array([-adv, adv, -adv, adv]),
+                beta=0.0,
+                grpo_loss_type="bnpo",
+            )
+            return value
+
+        return nn.value_and_grad(model, loss)(model)[1]["weight"]
+
+    def test_dapo_update_is_one_token_mean_over_the_accumulated_step(self):
+        expected = self._single_token_mean_gradient()
+        dapo = self._accumulated_update("dapo")
+        np.testing.assert_allclose(np.array(dapo), np.array(expected), atol=1e-6)
+        # Control: bnpo averages per-step means, weighting the short step's
+        # tokens more, so it does not give the same update.
+        bnpo = self._accumulated_update("bnpo")
+        self.assertFalse(np.allclose(np.array(bnpo), np.array(expected), atol=1e-4))
+
+    def test_dapo_normalizes_by_tokens_across_workers(self):
+        # Two identical workers: gradient average is a no-op, token sum doubles.
+        world = SimpleNamespace(size=lambda: 2, rank=lambda: 0)
+        dapo = self._accumulated_update(
+            "dapo",
+            world=world,
+            all_sum=lambda value, **kwargs: value * 2,
+            average=lambda gradients: gradients,
+        )
+        expected = self._single_token_mean_gradient()
+        np.testing.assert_allclose(np.array(dapo), np.array(expected), atol=1e-6)
+
+    def test_dapo_is_bnpo_within_a_microbatch(self):
+        logps = mx.array([[-1.0, -2.0, 0.0], [-0.5, 0.0, 0.0]])
+        mask = mx.array([[True, True, False], [True, False, False]])
+        dapo = objective(logps, logps, mask, grpo_loss_type="dapo")[0]
+        bnpo = objective(logps, logps, mask, grpo_loss_type="bnpo")[0]
+        self.assertEqual(dapo.item(), bnpo.item())
+
+    def test_cli_accepts_dapo_loss_type(self):
+        from mlx_lm_lora import train
+
+        parsed = train.build_parser().parse_args(["--grpo-loss-type", "dapo"])
+        self.assertEqual(parsed.grpo_loss_type, "dapo")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import mlx.core as mx
 import numpy as np
@@ -44,6 +44,9 @@ class TrainingProgress:
     optimizer_step: int = 0
     trained_tokens: int = 0
     grad_accum: Any = None
+    # Valid tokens behind ``grad_accum`` on this rank, for losses normalized
+    # over the whole accumulated step (GRPO ``dapo``). ``None`` when not saved.
+    grad_accum_tokens: Optional[float] = None
 
     @property
     def start_iteration(self) -> int:
@@ -119,6 +122,7 @@ def save_training_state(
     grad_accum=None,
     trained_tokens: int = 0,
     group=None,
+    grad_accum_tokens=None,
 ) -> Path:
     """Write the full training state to ``path`` (a directory).
 
@@ -150,11 +154,14 @@ def save_training_state(
         rank_arrays.update(
             {f"grad.{name}": value for name, value in tree_flatten(grad_accum)}
         )
+    if grad_accum_tokens is not None:
+        rank_arrays["grad_accum_tokens"] = mx.array(grad_accum_tokens, mx.float32)
     _write_safetensors_atomic(_rank_file(path, rank, ".safetensors"), rank_arrays)
     _write_json_atomic(
         _rank_file(path, rank, ".json"),
         {
             "has_grad_accum": grad_accum is not None,
+            "has_grad_accum_tokens": grad_accum_tokens is not None,
             "numpy_random_state": _numpy_state_to_json(),
         },
     )
@@ -218,11 +225,15 @@ def load_training_state(path, *, model, optimizer, group=None) -> TrainingProgre
             lambda name, _: rank_arrays[f"grad.{name}"], model.trainable_parameters()
         )
     mx.eval(model.trainable_parameters(), optimizer.state, mx.random.state, grad_accum)
+    grad_accum_tokens = None
+    if rank_meta.get("has_grad_accum_tokens"):
+        grad_accum_tokens = rank_arrays["grad_accum_tokens"].item()
     return TrainingProgress(
         iteration=metadata["iteration"],
         optimizer_step=metadata["optimizer_step"],
         trained_tokens=metadata["trained_tokens"],
         grad_accum=grad_accum,
+        grad_accum_tokens=grad_accum_tokens,
     )
 
 
@@ -251,6 +262,7 @@ def save_checkpoint(
     grad_accum=None,
     trained_tokens: int = 0,
     final: bool = False,
+    grad_accum_tokens=None,
 ) -> None:
     """Save trained weights and the resumable state.
 
@@ -284,6 +296,7 @@ def save_checkpoint(
             optimizer_step=optimizer_step,
             grad_accum=grad_accum,
             trained_tokens=trained_tokens,
+            grad_accum_tokens=grad_accum_tokens,
         )
         written.append(str(state_dir))
 
