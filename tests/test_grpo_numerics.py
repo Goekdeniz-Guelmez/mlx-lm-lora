@@ -827,6 +827,99 @@ class GRPOLifecycleTest(unittest.TestCase):
         self.assertEqual(seen[1]["finish_reasons"], ["stop", "length"])
         self.assertEqual(seen[1]["non_stop_penalty"], -5.0)
 
+    def test_non_stop_ratio_is_printed_in_the_training_report(self):
+        def generate(**kwargs):
+            out = ([mx.array([0]), mx.array([1])], ["a", "b"], [0, 0])
+            return (
+                out + (["stop", "length"],)
+                if kwargs.get("return_finish_reasons")
+                else out
+            )
+
+        def reward(**kwargs):
+            return [1.0, 3.0]
+
+        def batches(**kwargs):
+            while True:
+                yield ([[0]], [[]], ["0"], ["answer"], None)
+
+        reports = {}
+        for penalty in (None, -5.0):
+            with tempfile.TemporaryDirectory() as directory, patch.object(
+                grpo, "generate_grpo", generate
+            ), patch.object(grpo.tqdm, "write") as write:
+                args = grpo.GRPOTrainingArgs(
+                    iters=1,
+                    batch_size=1,
+                    group_size=2,
+                    steps_per_report=1,
+                    steps_per_save=10,
+                    beta=0,
+                    non_stop_penalty=penalty,
+                    adapter_file=Path(directory) / "adapter.safetensors",
+                )
+                grpo.train_grpo(
+                    TableModel(),
+                    None,
+                    None,
+                    optim.SGD(learning_rate=0.01),
+                    [],
+                    reward_funcs=[reward],
+                    args=args,
+                    iterate_batches=batches,
+                )
+            reports[penalty] = "".join(str(c.args[0]) for c in write.call_args_list)
+        self.assertIn("Did not stop: 50.0%", reports[-5.0])
+        self.assertNotIn("Did not stop", reports[None])
+
+    def test_evaluation_applies_the_non_stop_penalty(self):
+        calls, seen = [], []
+        real = grpo.calculate_rewards_and_advantages
+
+        def recording(*args, **kwargs):
+            seen.append(kwargs)
+            return real(*args, **kwargs)
+
+        def generate(**kwargs):
+            calls.append(kwargs)
+            out = ([mx.array([0]), mx.array([1])], ["a", "b"], [0, 0])
+            return (
+                out + (["stop", "length"],)
+                if kwargs.get("return_finish_reasons")
+                else out
+            )
+
+        def reward(**kwargs):
+            return [1.0, 3.0]
+
+        with patch.object(grpo, "generate_grpo", generate), patch.object(
+            grpo, "calculate_rewards_and_advantages", recording
+        ):
+            _, _, metrics = grpo.evaluate_grpo(
+                TableModel(),
+                None,
+                [([1], [], "p", "a")],
+                None,
+                1,
+                1,
+                0.0,
+                0.2,
+                None,
+                2,
+                8,
+                4,
+                0.8,
+                1.0,
+                0,
+                0.0,
+                reward_funcs=[reward],
+                non_stop_penalty=-5.0,
+            )
+        self.assertIs(calls[0]["return_finish_reasons"], True)
+        self.assertEqual(seen[0]["finish_reasons"], ["stop", "length"])
+        self.assertEqual(seen[0]["non_stop_penalty"], -5.0)
+        self.assertAlmostEqual(metrics["non_stop_ratio"], 0.5, places=6)
+
     def test_cli_and_config_default_non_stop_penalty(self):
         from mlx_lm_lora import train
 

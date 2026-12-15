@@ -432,7 +432,7 @@ mlx_lm_lora.train \
 - `--reward-functions-file`: Path to custom reward functions file
 - `--reward-weights`: JSON list of weights for each reward function
 - `--grpo-loss-type`: Loss variant - `grpo`, `bnpo`, or `dr_grpo`
-- `--non-stop-penalty`: Replace the reward of completions that hit `--max-completion-length` without stopping (no EOS or answer delimiter) with this value, before group normalization (open-instruct's `--non_stop_penalty`). Off by default; when set, `non_stop_ratio` is reported
+- `--non-stop-penalty`: Replace the reward of completions that hit `--max-completion-length` without stopping (no EOS or answer delimiter) with this value, before group normalization (open-instruct's `--non_stop_penalty` together with `--non_stop_penalty_value`, folded into one flag). Off by default; when set, the share of completions that did not stop is printed in each training report ("Did not stop") and passed to the training callback as `train_non_stop_ratio`
 
 GRPO scores the exact sampled tokens with their prompt context, including the
 first completion token and any sampled stop token. Each rollout is used for one
