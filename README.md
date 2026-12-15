@@ -300,7 +300,7 @@ including the final token.
 |---|---|---|
 | `--dsla-loss` | `dpo` | Preference objective: `dpo`, `orpo`, or `cpo` |
 | `--beta` | `0.1` | DPO/CPO margin scale or ORPO preference-term weight |
-| `--dpo-cpo-loss-type` | `sigmoid` | DPO/CPO loss: `sigmoid`, `hinge`, `ipo`, or `dpop`; DPO also `dpo_norm` |
+| `--dpo-cpo-loss-type` | `sigmoid` | DPO/CPO loss: `sigmoid`, `hinge`, `ipo`, or `dpop` |
 | `--latent-weight` | `0.1` | Weight of the latent objective |
 | `--latent-margin` | `0.05` | Target prompt-response similarity margin |
 | `--latent-gamma` | `10` | Soft-margin sharpness |

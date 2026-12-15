@@ -34,7 +34,9 @@ class DPONormTest(unittest.TestCase):
     def test_scores_are_means_over_response_tokens(self):
         scores = mx.array([[2.0, 4.0, 0.0]])
         mask = mx.array([[1.0, 1.0, 1.0, 0.0]])  # 2 scored targets after the shift
-        self.assertEqual(dpo_trainer.compute_score(scores, mask, "dpo_norm").item(), 3.0)
+        self.assertEqual(
+            dpo_trainer.compute_score(scores, mask, "dpo_norm").item(), 3.0
+        )
 
     def test_matches_open_instruct_dpo_norm(self):
         """open-instruct dpo_utils: average log-probs, then -logsigmoid(beta * margin)."""
@@ -50,9 +52,9 @@ class DPONormTest(unittest.TestCase):
             m = mask[:, 1:]
             return (scores * m).sum(-1) / m.sum(-1)
 
-        margin = (mean(policy_chosen, chosen_mask) - mean(policy_rejected, rejected_mask)) - (
-            mean(ref_chosen, chosen_mask) - mean(ref_rejected, rejected_mask)
-        )
+        margin = (
+            mean(policy_chosen, chosen_mask) - mean(policy_rejected, rejected_mask)
+        ) - (mean(ref_chosen, chosen_mask) - mean(ref_rejected, rejected_mask))
         expected = np.mean(np.log1p(np.exp(-beta * margin)))
 
         cm, rm = mx.array(chosen_mask), mx.array(rejected_mask)
@@ -70,7 +72,45 @@ class DPONormTest(unittest.TestCase):
         )
         self.assertAlmostEqual(loss.item(), float(expected), places=6)
 
-    def _train_once(self, seq_step_size):
+    def test_logged_logps_are_mean_token_logps(self):
+        """Mean-score losses must not be divided by the token count again."""
+        policy_chosen = mx.array([[-1.0, -2.0, 0.0], [-0.5, -0.5, -0.5]])
+        policy_rejected = mx.array([[-3.0, 0.0, 0.0], [-1.0, -2.0, -4.0]])
+        chosen_mask = mx.array([[1, 1, 1, 0], [1, 1, 1, 1]], dtype=mx.float32)
+        rejected_mask = mx.array([[1, 1, 0, 0], [1, 1, 1, 1]], dtype=mx.float32)
+        # Per-row mean token log-probs: chosen (-1.5, -0.5), rejected (-3, -7/3).
+        expected_chosen = (-1.5 + -0.5) / 2
+        expected_rejected = (-3.0 + -7.0 / 3) / 2
+
+        for loss_type in ("sigmoid", "dpo_norm", "ipo"):
+            with self.subTest(loss_type=loss_type):
+                chosen = dpo_trainer.compute_score(
+                    policy_chosen, chosen_mask, loss_type
+                )
+                rejected = dpo_trainer.compute_score(
+                    policy_rejected, rejected_mask, loss_type
+                )
+                _, _, _, metrics = dpo_trainer.dpo_loss(
+                    policy_chosen_score=chosen,
+                    policy_rejected_score=rejected,
+                    reference_chosen_score=mx.zeros_like(chosen),
+                    reference_rejected_score=mx.zeros_like(rejected),
+                    chosen_masks=chosen_mask,
+                    rejected_masks=rejected_mask,
+                    beta=0.1,
+                    delta=0.0,
+                    loss_type=loss_type,
+                )
+                self.assertAlmostEqual(
+                    metrics["policy_chosen_logps"].item(), expected_chosen, places=6
+                )
+                self.assertAlmostEqual(
+                    metrics["policy_rejected_logps"].item(),
+                    expected_rejected,
+                    places=6,
+                )
+
+    def _train_once(self):
         rows = [
             {
                 "chosen": [1, 2, i + 3, i + 4, 5, 6],
@@ -96,7 +136,6 @@ class DPONormTest(unittest.TestCase):
                     steps_per_eval=1000,
                     steps_per_save=1000,
                     max_seq_length=64,
-                    seq_step_size=seq_step_size,
                     save_training_state=False,
                     adapter_file=str(Path(directory) / "adapters.safetensors"),
                 ),
@@ -106,7 +145,7 @@ class DPONormTest(unittest.TestCase):
 
     def test_training_with_dpo_norm_updates_finite_weights(self):
         before = dict(tree_flatten(_tiny_model().trainable_parameters()))
-        after = self._train_once(seq_step_size=None)
+        after = self._train_once()
         changed = any(
             not np.allclose(np.array(after[name]), np.array(value))
             for name, value in before.items()
@@ -117,7 +156,9 @@ class DPONormTest(unittest.TestCase):
     def test_cli_accepts_dpo_norm_for_dpo_and_refuses_it_elsewhere(self):
         parsed = train.build_parser().parse_args(["--dpo-cpo-loss-type", "dpo_norm"])
         self.assertEqual(parsed.dpo_cpo_loss_type, "dpo_norm")
-        with self.assertRaisesRegex(ValueError, "only implemented for --train-mode dpo"):
+        with self.assertRaisesRegex(
+            ValueError, "only implemented for --train-mode dpo"
+        ):
             train.main({"train_mode": "cpo", "dpo_cpo_loss_type": "dpo_norm"})
 
 

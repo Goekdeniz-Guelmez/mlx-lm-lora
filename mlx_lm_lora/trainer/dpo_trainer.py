@@ -105,6 +105,15 @@ def dpo_loss(
     num_rejected_tokens = rejected_masks[:, 1:].sum(-1)
     num_tokens = (num_chosen_tokens + num_rejected_tokens).sum()
 
+    # Mean-score loss types already receive per-token means; the others
+    # receive sums, which are averaged here for logging.
+    if loss_type in MEAN_SCORE_LOSS_TYPES:
+        policy_chosen_logps = policy_chosen_score
+        policy_rejected_logps = policy_rejected_score
+    else:
+        policy_chosen_logps = policy_chosen_score / num_chosen_tokens
+        policy_rejected_logps = policy_rejected_score / num_rejected_tokens
+
     chosen_reward = beta * mx.mean(policy_chosen_score - reference_chosen_score)
     rejected_reward = beta * mx.mean(policy_rejected_score - reference_rejected_score)
     reward = mx.stack([chosen_reward, rejected_reward])
@@ -113,8 +122,8 @@ def dpo_loss(
     metrics = {
         "accuracies": mx.mean((chosen_reward > rejected_reward).astype(mx.float32)),
         "margins": mx.mean(chosen_reward - rejected_reward),
-        "policy_rejected_logps": mx.mean(policy_rejected_score / num_rejected_tokens),
-        "policy_chosen_logps": mx.mean(policy_chosen_score / num_chosen_tokens),
+        "policy_rejected_logps": mx.mean(policy_rejected_logps),
+        "policy_chosen_logps": mx.mean(policy_chosen_logps),
         "rejected_logits_mean": mx.mean(policy_rejected_score),
         "chosen_logits_mean": mx.mean(policy_chosen_score),
     }
