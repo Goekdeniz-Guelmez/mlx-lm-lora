@@ -588,9 +588,9 @@ def iterate_grpo_batches(
     if drop_long_prompts:
         candidates = [i for i in candidates if len(dataset[i][0]) <= max_seq_length]
     idx = sorted(candidates, key=length_key)
+    dropped = len(dataset) - len(idx)
 
     if len(idx) < batch_size:
-        dropped = len(dataset) - len(idx)
         raise ValueError(
             f"Dataset must have at least batch_size={batch_size} "
             f"examples but only has {len(idx)}"
@@ -606,6 +606,11 @@ def iterate_grpo_batches(
     step, rank = world.size(), world.rank()
     if batch_size % step != 0:
         raise ValueError("The batch size must be divisible by the number of workers")
+    if dropped and rank == 0:
+        tqdm.write(
+            f"Dropped {dropped} of {len(dataset)} GRPO prompt(s) longer than "
+            f"max_seq_length={max_seq_length} tokens."
+        )
 
     def batch_index_generator():
         for i in range(0, len(idx) - batch_size + 1, batch_size):

@@ -604,6 +604,31 @@ class GRPOLifecycleTest(unittest.TestCase):
         # The default still truncates and keeps every row.
         self.assertIn([1, 2, 3], truncated[0])
 
+    def test_dropped_prompt_count_and_limit_are_reported(self):
+        dataset = [
+            ([1, 2, 3, 4, 5], [], "long", "answer"),
+            ([6, 7, 8], [], "exact", "answer"),
+            ([9], [], "short", "answer"),
+        ]
+        world = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
+        reports = {}
+        for drop, limit in ((True, 3), (True, 5), (False, 3)):
+            with patch.object(
+                grpo.mx.distributed, "init", return_value=world
+            ), patch.object(grpo.tqdm, "write") as write:
+                next(
+                    grpo.iterate_grpo_batches(dataset, 2, limit, drop_long_prompts=drop)
+                )
+            reports[drop, limit] = [call.args[0] for call in write.call_args_list]
+
+        self.assertEqual(
+            reports[True, 3],
+            ["Dropped 1 of 3 GRPO prompt(s) longer than max_seq_length=3 tokens."],
+        )
+        # Nothing is reported when nothing is dropped or dropping is off.
+        self.assertEqual(reports[True, 5], [])
+        self.assertEqual(reports[False, 3], [])
+
     def test_dropping_every_prompt_is_an_error_that_says_so(self):
         dataset = [([1, 2, 3, 4], [], "long", "answer")]
         world = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
