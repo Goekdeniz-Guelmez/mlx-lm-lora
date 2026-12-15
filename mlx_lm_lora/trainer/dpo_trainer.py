@@ -7,7 +7,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 from mlx.nn.utils import average_gradients
-from mlx.utils import tree_map
+from mlx.utils import tree_flatten, tree_map
 from mlx_lm.models.cache import make_prompt_cache
 from mlx_lm.tuner.callbacks import TrainingCallback
 from tqdm import tqdm
@@ -43,6 +43,27 @@ class DPOTrainingArgs(SFTTrainingArgs):
             "help": "Path to reference model weights. If None, uses the same model."
         },
     )
+
+
+def check_finite_step(lvalue, grad, iteration):
+    """Raise on every rank if any rank's loss or gradients are non-finite.
+
+    Gradients are averaged across ranks, so one rank's NaN reaches every
+    rank's weights. The local flag is summed over all ranks so that every rank
+    raises together, before the optimizer update and before any checkpoint is
+    written, instead of only the rank that saw the NaN (which would leave the
+    others blocked at the next collective).
+    """
+    finite = mx.all(mx.isfinite(lvalue))
+    for _, value in tree_flatten(grad):
+        finite = finite & mx.all(mx.isfinite(value))
+    bad_ranks = mx.distributed.all_sum((~finite).astype(mx.float32)).item()
+    if bad_ranks > 0:
+        raise FloatingPointError(
+            f"Non-finite DPO loss or gradients at iteration {iteration} on "
+            f"{int(bad_ranks)} rank(s); training aborted before the optimizer "
+            "update and before saving."
+        )
 
 
 def get_token_scores(model, x, mask, cache=None):
@@ -354,7 +375,7 @@ def train_dpo(
     loss_value_and_grad = nn.value_and_grad(model, loss_wrapper)
 
     @partial(mx.compile, inputs=state, outputs=state)
-    def step(batch, prev_grad, do_update):
+    def step(batch, prev_grad):
         chosen, rejected, chosen_masks, rejected_masks = batch
 
         (lvalue, reward, toks, metrics), grad = loss_value_and_grad(
@@ -364,16 +385,18 @@ def train_dpo(
         if prev_grad is not None:
             grad = tree_map(lambda x, y: x + y, grad, prev_grad)
 
-        if do_update:
-            grad = average_gradients(grad)
-            if args.gradient_accumulation_steps > 1:
-                grad = tree_map(lambda x: x / args.gradient_accumulation_steps, grad)
-            optimizer.update(model, grad)
-            grad = None
-
         return lvalue, reward, toks, metrics, grad
 
-    def seq_split_step(batch, prev_grad, do_update):
+    # Separate from ``step`` so the loss and gradients can be checked on every
+    # rank (check_finite_step) before the optimizer state is touched.
+    @partial(mx.compile, inputs=state, outputs=state)
+    def apply_update(grad):
+        grad = average_gradients(grad)
+        if args.gradient_accumulation_steps > 1:
+            grad = tree_map(lambda x: x / args.gradient_accumulation_steps, grad)
+        optimizer.update(model, grad)
+
+    def seq_split_step(batch, prev_grad):
         chosen, rejected, chosen_masks, rejected_masks = batch
         batch_size = chosen.shape[0]
 
@@ -497,15 +520,6 @@ def train_dpo(
         if prev_grad is not None:
             seq_grad_accum = tree_map(lambda x, y: x + y, seq_grad_accum, prev_grad)
 
-        if do_update:
-            seq_grad_accum = average_gradients(seq_grad_accum)
-            if args.gradient_accumulation_steps > 1:
-                seq_grad_accum = tree_map(
-                    lambda x: x / args.gradient_accumulation_steps, seq_grad_accum
-                )
-            optimizer.update(model, seq_grad_accum)
-            seq_grad_accum = None
-
         return lvalue, reward, toks, metrics, seq_grad_accum
 
     model.train()
@@ -589,27 +603,18 @@ def train_dpo(
 
         if efficient and batch[0].shape[1] > seq_step_size:
             lvalue, reward, toks, metrics, grad_accum = seq_split_step(
-                batch,
-                grad_accum,
-                it % grad_accum_steps == 0,
+                batch, grad_accum
             )
         else:
-            lvalue, reward, toks, metrics, grad_accum = step(
-                batch,
-                grad_accum,
-                it % grad_accum_steps == 0,
-            )
+            lvalue, reward, toks, metrics, grad_accum = step(batch, grad_accum)
 
-        # The compiled step applies the update before the loss is seen here, so
-        # stop at the first non-finite loss instead of training on NaNs; nothing
-        # from this step has been saved.
-        if not mx.isfinite(lvalue).item():
-            raise FloatingPointError(
-                f"Non-finite DPO loss at iteration {it}; training aborted "
-                "before saving."
-            )
+        # Stop at the first non-finite loss or gradient on any rank, before
+        # the update reaches the weights and before anything is saved.
+        check_finite_step(lvalue, grad_accum, it)
 
         if it % grad_accum_steps == 0:
+            apply_update(grad_accum)
+            grad_accum = None
             opt_step += 1
             if (
                 args.qat_enable
