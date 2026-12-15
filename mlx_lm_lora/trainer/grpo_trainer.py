@@ -80,6 +80,15 @@ class GRPOTrainingArgs(SFTTrainingArgs):
             "help": "Weights for each reward function. Must match the number of reward functions. If `None`, all rewards are weighted equally with weight `1.0`."
         },
     )
+    drop_long_prompts: bool = field(
+        default=False,
+        metadata={
+            "help": (
+                "Skip prompts longer than max_seq_length instead of truncating "
+                "them, as open-instruct's max_prompt_token_length filter does."
+            )
+        },
+    )
     importance_sampling_level: str = field(
         default="token",
         metadata={
@@ -531,19 +540,22 @@ def iterate_grpo_batches(
     batch_size: int,
     max_seq_length: int,
     train: bool = False,
+    drop_long_prompts: bool = False,
 ) -> Iterator[GRPOBatch]:
     """Yield distributed GRPO batches with bounded prompt lengths.
 
     GRPO generates from the tokenized prompt and uses the answer text only for
     reward computation. Prompts longer than ``max_seq_length`` are therefore
     prefix-truncated before rollout; the original prompt and answer strings
-    remain unchanged for reward functions.
+    remain unchanged for reward functions. With ``drop_long_prompts`` they are
+    skipped instead, so no rollout starts from a cut prompt.
 
     Args:
         dataset: Tokenized GRPO examples with optional type metadata.
         batch_size: Global batch size, divisible by the worker count.
         max_seq_length: Maximum number of prompt tokens passed to the model.
         train: Whether to randomize the batch order.
+        drop_long_prompts: Skip prompts longer than ``max_seq_length``.
 
     Yields:
         Tuples containing prompt tokens, answer tokens, prompt text, answer
@@ -572,12 +584,22 @@ def iterate_grpo_batches(
         # Answer tokens are not fed to the GRPO rollout or loss model.
         return min(len(dataset[i][0]), max_seq_length)
 
-    idx = sorted(range(len(dataset)), key=length_key)
+    candidates = range(len(dataset))
+    if drop_long_prompts:
+        candidates = [i for i in candidates if len(dataset[i][0]) <= max_seq_length]
+    idx = sorted(candidates, key=length_key)
 
-    if len(dataset) < batch_size:
+    if len(idx) < batch_size:
+        dropped = len(dataset) - len(idx)
         raise ValueError(
             f"Dataset must have at least batch_size={batch_size} "
-            f"examples but only has {len(dataset)}."
+            f"examples but only has {len(idx)}"
+            + (
+                f" after dropping {dropped} prompt(s) longer than "
+                f"max_seq_length={max_seq_length}."
+                if dropped
+                else "."
+            )
         )
 
     world = mx.distributed.init()
@@ -645,6 +667,7 @@ def evaluate_grpo(
     grpo_loss_type: str = "grpo",
     importance_sampling_level: str = "token",
     end_answer_token: str = "</answer>",
+    drop_long_prompts: bool = False,
 ):
     was_training = model.training
     try:
@@ -663,6 +686,8 @@ def evaluate_grpo(
                 dataset=dataset,
                 batch_size=batch_size,
                 max_seq_length=max_seq_length,
+                # Only passed when set, so custom iterators keep working.
+                **({"drop_long_prompts": True} if drop_long_prompts else {}),
             ),
         ):
             prompt_tokens, answer_tokens, prompt_text, answer_text, type_info = batch
@@ -965,6 +990,8 @@ def train_grpo(
             batch_size=args.batch_size,
             max_seq_length=args.max_seq_length,
             train=True,
+            # Only passed when set, so custom iterators keep working.
+            **({"drop_long_prompts": True} if args.drop_long_prompts else {}),
         )
     )
     for it in pbar:
@@ -996,6 +1023,7 @@ def train_grpo(
                 iterate_batches=iterate_batches,
                 grpo_loss_type=args.grpo_loss_type,
                 end_answer_token=end_answer_token,
+                drop_long_prompts=args.drop_long_prompts,
                 temperature=args.temperature,
                 top_p=args.top_p,
                 top_k=args.top_k,

@@ -432,6 +432,7 @@ mlx_lm_lora.train \
 - `--reward-functions-file`: Path to custom reward functions file
 - `--reward-weights`: JSON list of weights for each reward function
 - `--grpo-loss-type`: Loss variant - `grpo`, `bnpo`, or `dr_grpo`
+- `--drop-long-prompts`: Skip prompts longer than `--max-seq-length` instead of truncating them (open-instruct's `max_prompt_token_length` filter)
 
 GRPO scores the exact sampled tokens with their prompt context, including the
 first completion token and any sampled stop token. Each rollout is used for one
@@ -1007,6 +1008,7 @@ store optimizer moments, so for large full fine-tunes pass
 --reward-functions-file <path>    # Custom reward functions file
 --reward-weights "[0.5, 0.5]"    # JSON list of reward weights
 --grpo-loss-type grpo             # grpo, bnpo, dr_grpo
+--drop-long-prompts               # Skip, don't truncate, over-long prompts
 ```
 
 **GSPO (GRPO + Importance Sampling):**

@@ -585,6 +585,81 @@ class GRPOLifecycleTest(unittest.TestCase):
         self.assertEqual(optimizer.step.item(), 2)
         self.assertTrue(mx.all(mx.isfinite(model.weight)).item())
 
+    def test_batch_iterator_can_drop_instead_of_truncating_long_prompts(self):
+        dataset = [
+            ([1, 2, 3, 4, 5], [], "long", "answer"),
+            ([6, 7, 8], [], "exact", "answer"),
+            ([9], [], "short", "answer"),
+        ]
+        world = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
+        with patch.object(grpo.mx.distributed, "init", return_value=world):
+            batch = next(
+                grpo.iterate_grpo_batches(dataset, 2, 3, drop_long_prompts=True)
+            )
+            truncated = next(grpo.iterate_grpo_batches(dataset, 3, 3))
+
+        # A prompt exactly at the limit is kept, as open-instruct's `<=` filter does.
+        self.assertEqual(batch[0], [[9], [6, 7, 8]])
+        self.assertEqual(batch[2], ["short", "exact"])
+        # The default still truncates and keeps every row.
+        self.assertIn([1, 2, 3], truncated[0])
+
+    def test_dropping_every_prompt_is_an_error_that_says_so(self):
+        dataset = [([1, 2, 3, 4], [], "long", "answer")]
+        world = SimpleNamespace(size=lambda: 1, rank=lambda: 0)
+        with patch.object(grpo.mx.distributed, "init", return_value=world):
+            with self.assertRaisesRegex(ValueError, "after dropping 1 prompt"):
+                next(grpo.iterate_grpo_batches(dataset, 1, 3, drop_long_prompts=True))
+
+    def test_training_passes_drop_long_prompts_only_when_enabled(self):
+        calls = []
+
+        def batches(**kwargs):
+            calls.append(kwargs)
+            while True:
+                yield ([[0]], [[]], ["0"], ["answer"], None)
+
+        def generate(**kwargs):
+            return [mx.array([0]), mx.array([1])], ["a", "b"], [0, 0]
+
+        def reward(**kwargs):
+            return [1.0, 3.0]
+
+        for enabled in (False, True):
+            with tempfile.TemporaryDirectory() as directory, patch.object(
+                grpo, "generate_grpo", generate
+            ):
+                args = grpo.GRPOTrainingArgs(
+                    iters=1,
+                    batch_size=1,
+                    group_size=2,
+                    steps_per_report=1,
+                    steps_per_save=10,
+                    beta=0,
+                    drop_long_prompts=enabled,
+                    adapter_file=Path(directory) / "adapter.safetensors",
+                )
+                grpo.train_grpo(
+                    TableModel(),
+                    None,
+                    None,
+                    optim.SGD(learning_rate=0.01),
+                    [],
+                    reward_funcs=[reward],
+                    args=args,
+                    iterate_batches=batches,
+                )
+        self.assertNotIn("drop_long_prompts", calls[0])
+        self.assertIs(calls[1]["drop_long_prompts"], True)
+
+    def test_cli_and_config_default_drop_long_prompts(self):
+        from mlx_lm_lora import train
+
+        self.assertIs(train.CONFIG_DEFAULTS["drop_long_prompts"], False)
+        parsed = train.build_parser().parse_args(["--drop-long-prompts"])
+        self.assertIs(parsed.drop_long_prompts, True)
+        self.assertIsNone(train.build_parser().parse_args([]).drop_long_prompts)
+
 
 if __name__ == "__main__":
     unittest.main()

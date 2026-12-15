@@ -155,6 +155,7 @@ CONFIG_DEFAULTS = {
     "reward_functions_file": None,
     "grpo_loss_type": "grpo",
     "importance_sampling_level": "token",
+    "drop_long_prompts": False,
     "klpo_route": "token",
     "klpo_kl_estimator": "mc",
     "klpo_mc_samples": 128,
@@ -568,6 +569,15 @@ def build_parser():
         choices=["token", "sequence"],
         default="token",
         help="Level of importance sampling to use (default: token).",
+    )
+    parser.add_argument(
+        "--drop-long-prompts",
+        action="store_true",
+        help=(
+            "GRPO: skip prompts longer than --max-seq-length instead of "
+            "truncating them."
+        ),
+        default=None,
     )
     parser.add_argument(
         "--klpo-route",
@@ -1012,6 +1022,7 @@ def train_model(
                 ),
                 importance_sampling_level=args.importance_sampling_level,
                 grpo_loss_type=args.grpo_loss_type,
+                drop_long_prompts=args.drop_long_prompts,
             ),
             training_callback=training_callback,
         )
@@ -1373,6 +1384,7 @@ def evaluate_model(
             iterate_batches=iterate_batches,
             grpo_loss_type=args.grpo_loss_type,
             end_answer_token=getattr(args, "end_answer_token", None),
+            drop_long_prompts=args.drop_long_prompts,
             temperature=args.temperature,
             top_p=getattr(args, "top_p", 1.0),
             top_k=getattr(args, "top_k", -1),
