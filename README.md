@@ -260,7 +260,7 @@ mlx_lm_lora.train \
 **Key Parameters:**
 
 - `--beta`: KL penalty strength (default: 0.1)
-- `--dpo-cpo-loss-type`: Loss function - `sigmoid`, `hinge`, `ipo`, or `dpop`
+- `--dpo-cpo-loss-type`: Loss function - `sigmoid`, `hinge`, `ipo`, `dpop`, or `dpo_norm` (DPO only: sigmoid on mean per-token log-probs, open-instruct's default)
 - `--delta`: Margin for hinge loss (default: 50.0)
 - `--reference-model-path`: Reference model path (uses main model if not specified)
 
@@ -971,7 +971,7 @@ store optimizer moments, so for large full fine-tunes pass
 
 ```shell
 --beta 0.1                        # KL penalty strength
---dpo-cpo-loss-type sigmoid       # sigmoid, hinge, ipo, dpop
+--dpo-cpo-loss-type sigmoid       # sigmoid, hinge, ipo, dpop (DPO: dpo_norm)
 --delta 50.0                      # Margin for hinge loss
 --reference-model-path <path>     # Reference model path
 ```

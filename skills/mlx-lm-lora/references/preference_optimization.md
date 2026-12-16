@@ -18,7 +18,8 @@ incompatible message formats and truncation. Keep an evaluation split that
 tests preference gains and general capabilities. Choose an explicit step budget;
 the current MCP server cannot execute epoch-only budgets correctly.
 
-DPO/CPO margin variants use `dpo_cpo_loss_type`: sigmoid, hinge, ipo or dpop;
+DPO/CPO margin variants use `dpo_cpo_loss_type`: sigmoid, hinge, ipo or dpop
+(DPO also accepts dpo_norm: sigmoid on mean per-token log-probs);
 `delta` is the DPOP penalty, and `beta` scales the preference objective.
 DSLA selects its underlying objective with `dsla_loss` separately. Prefer one
 controlled baseline before changing loss variants, QAT or long-context behavior.
