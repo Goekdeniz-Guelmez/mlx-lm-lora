@@ -1373,14 +1373,16 @@ def evaluate_model(
                 )
                 return
 
-        from .trainer.grpo_trainer import iterate_batches, loss_fn
-
         test_loss, test_ntokens, test_metrics = evaluate_grpo(
             model=model,
             dataset=test_set,
-            loss_fn=loss_fn,
             ref_model=reference_model,
             reward_funcs=reward_funcs,
+            reward_weights=(
+                [float(x) for x in args.reward_weights.strip("[]").split(",")]
+                if args.reward_weights
+                else None
+            ),
             tokenizer=tokenizer,
             group_size=args.group_size,
             batch_size=args.batch_size,
@@ -1390,9 +1392,8 @@ def evaluate_model(
             beta=args.beta,
             epsilon=args.epsilon,
             epsilon_high=args.epsilon_high,
-            iterate_batches=iterate_batches,
             grpo_loss_type=args.grpo_loss_type,
-            end_answer_token=getattr(args, "end_answer_token", None),
+            importance_sampling_level=args.importance_sampling_level,
             advantage_epsilon=args.advantage_epsilon,
             temperature=args.temperature,
             top_p=getattr(args, "top_p", 1.0),

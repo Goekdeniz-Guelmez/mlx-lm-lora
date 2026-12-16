@@ -105,14 +105,17 @@ def dpo_loss(
     num_rejected_tokens = rejected_masks[:, 1:].sum(-1)
     num_tokens = (num_chosen_tokens + num_rejected_tokens).sum()
 
+    chosen_score_mean = mx.mean(policy_chosen_score)
+    rejected_score_mean = mx.mean(policy_rejected_score)
     # Mean-score loss types already receive per-token means; the others
-    # receive sums, which are averaged here for logging.
+    # receive sums, which are averaged here for logging. Reuse the same array
+    # for mean-score types: two identical graph outputs break mx.compile.
     if loss_type in MEAN_SCORE_LOSS_TYPES:
-        policy_chosen_logps = policy_chosen_score
-        policy_rejected_logps = policy_rejected_score
+        policy_chosen_logps = chosen_score_mean
+        policy_rejected_logps = rejected_score_mean
     else:
-        policy_chosen_logps = policy_chosen_score / num_chosen_tokens
-        policy_rejected_logps = policy_rejected_score / num_rejected_tokens
+        policy_chosen_logps = mx.mean(policy_chosen_score / num_chosen_tokens)
+        policy_rejected_logps = mx.mean(policy_rejected_score / num_rejected_tokens)
 
     chosen_reward = beta * mx.mean(policy_chosen_score - reference_chosen_score)
     rejected_reward = beta * mx.mean(policy_rejected_score - reference_rejected_score)
@@ -122,10 +125,10 @@ def dpo_loss(
     metrics = {
         "accuracies": mx.mean((chosen_reward > rejected_reward).astype(mx.float32)),
         "margins": mx.mean(chosen_reward - rejected_reward),
-        "policy_rejected_logps": mx.mean(policy_rejected_logps),
-        "policy_chosen_logps": mx.mean(policy_chosen_logps),
-        "rejected_logits_mean": mx.mean(policy_rejected_score),
-        "chosen_logits_mean": mx.mean(policy_chosen_score),
+        "policy_rejected_logps": policy_rejected_logps,
+        "policy_chosen_logps": policy_chosen_logps,
+        "rejected_logits_mean": rejected_score_mean,
+        "chosen_logits_mean": chosen_score_mean,
     }
 
     mx.clear_cache()
@@ -495,13 +498,15 @@ def train_dpo(
                 chunk = tokens[:, start:end]
                 chunk_mask = masks[:, start:end]
 
-                def local_loss_fn(model):
+                def local_loss_fn():
                     local_sum = get_token_scores(
                         model, chunk, chunk_mask, cache=cache
                     ).sum(-1)
                     return (local_sum * weights).sum()
 
-                grad = mx.grad(local_loss_fn)(model)
+                # mx.grad cannot differentiate with respect to an nn.Module;
+                # nn.value_and_grad takes the model's trainable parameters.
+                _, grad = nn.value_and_grad(model, local_loss_fn)()
                 if seq_grad_accum is None:
                     seq_grad_accum = grad
                 else:
