@@ -8,6 +8,8 @@ from functools import wraps
 
 import mlx.core as mx
 
+from ..mlx_lm_compat import gated_delta_module
+
 _WARNED_MISSING_GATED_DELTA_VJP = False
 
 
@@ -26,7 +28,7 @@ def enable_fast_vjps() -> bool:
     """
     global _WARNED_MISSING_GATED_DELTA_VJP
 
-    from mlx_lm.models import gated_delta
+    gated_delta = gated_delta_module()
 
     original = getattr(
         gated_delta,
