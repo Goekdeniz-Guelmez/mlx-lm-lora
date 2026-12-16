@@ -28,6 +28,14 @@ from .online_rl_utils import (
 )
 from .sft_trainer import SFTTrainingArgs, average_gradients, grad_checkpoint
 
+#: Added to each group's reward standard deviation when normalizing advantages.
+DEFAULT_ADVANTAGE_EPSILON = 1e-4
+
+
+def _check_advantage_epsilon(advantage_epsilon: float) -> None:
+    if not (np.isfinite(advantage_epsilon) and advantage_epsilon > 0):
+        raise ValueError("advantage_epsilon must be a positive finite number.")
+
 
 @dataclass
 class GRPOTrainingArgs(SFTTrainingArgs):
@@ -78,6 +86,15 @@ class GRPOTrainingArgs(SFTTrainingArgs):
         default=None,
         metadata={
             "help": "Weights for each reward function. Must match the number of reward functions. If `None`, all rewards are weighted equally with weight `1.0`."
+        },
+    )
+    advantage_epsilon: float = field(
+        default=DEFAULT_ADVANTAGE_EPSILON,
+        metadata={
+            "help": (
+                "Positive constant added to each group's reward standard "
+                "deviation when normalizing advantages. open-instruct uses 1e-8."
+            )
         },
     )
     importance_sampling_level: str = field(
@@ -294,6 +311,7 @@ def calculate_rewards_and_advantages(
     batch_indices: List[int],
     unique_prompt_indices: List[int],
     reward_weights: Optional[List[float]] = None,
+    advantage_epsilon: float = DEFAULT_ADVANTAGE_EPSILON,
 ):
     """Evaluate each reward once and normalize groups on the CPU.
 
@@ -303,6 +321,7 @@ def calculate_rewards_and_advantages(
     """
     if not reward_funcs or not all_completion_texts:
         raise ValueError("At least one reward function and completion are required.")
+    _check_advantage_epsilon(advantage_epsilon)
     if reward_weights is not None and len(reward_weights) != len(reward_funcs):
         raise ValueError(
             "Number of reward weights must match number of reward functions"
@@ -359,7 +378,7 @@ def calculate_rewards_and_advantages(
             raise ValueError("Each prompt group must contain at least one completion.")
         group = rewards[indices]
         mean, std = group.mean(), group.std()
-        advantages[indices] = (group - mean) / (std + 1e-4)
+        advantages[indices] = (group - mean) / (std + advantage_epsilon)
         means.append(mean)
         stds.append(std)
     metrics.update(
@@ -378,7 +397,14 @@ def calculate_rewards_and_advantages(
     }
 
 
-def _rollout_rewards(batch, texts, indices, reward_funcs, reward_weights):
+def _rollout_rewards(
+    batch,
+    texts,
+    indices,
+    reward_funcs,
+    reward_weights,
+    advantage_epsilon=DEFAULT_ADVANTAGE_EPSILON,
+):
     _, _, prompts, answers, types = batch
     return calculate_rewards_and_advantages(
         reward_funcs=reward_funcs,
@@ -389,6 +415,7 @@ def _rollout_rewards(batch, texts, indices, reward_funcs, reward_weights):
         batch_indices=indices,
         unique_prompt_indices=sorted(set(indices)),
         reward_weights=reward_weights,
+        advantage_epsilon=advantage_epsilon,
     )
 
 
@@ -645,6 +672,7 @@ def evaluate_grpo(
     grpo_loss_type: str = "grpo",
     importance_sampling_level: str = "token",
     end_answer_token: str = "</answer>",
+    advantage_epsilon: float = DEFAULT_ADVANTAGE_EPSILON,
 ):
     was_training = model.training
     try:
@@ -682,7 +710,12 @@ def evaluate_grpo(
             )
 
             advantages, reward_metrics = _rollout_rewards(
-                batch, all_completion_texts, batch_indices, reward_funcs, reward_weights
+                batch=batch,
+                texts=all_completion_texts,
+                indices=batch_indices,
+                reward_funcs=reward_funcs,
+                reward_weights=reward_weights,
+                advantage_epsilon=advantage_epsilon,
             )
 
             if loss_fn is grpo_loss:
@@ -856,6 +889,8 @@ def train_grpo(
     grad_accum_steps = args.gradient_accumulation_steps
     if grad_accum_steps < 1:
         raise ValueError("gradient_accumulation_steps must be at least 1")
+    # Fail before resuming or generating rather than after the first rollout.
+    _check_advantage_epsilon(args.advantage_epsilon)
 
     progress = resume_training(args, model, optimizer)
     state = [model.state, optimizer.state, mx.random.state]
@@ -996,6 +1031,7 @@ def train_grpo(
                 iterate_batches=iterate_batches,
                 grpo_loss_type=args.grpo_loss_type,
                 end_answer_token=end_answer_token,
+                advantage_epsilon=args.advantage_epsilon,
                 temperature=args.temperature,
                 top_p=args.top_p,
                 top_k=args.top_k,
@@ -1035,11 +1071,12 @@ def train_grpo(
         )
 
         advantages, reward_metrics = _rollout_rewards(
-            batch,
-            all_completion_texts,
-            batch_indices,
-            reward_funcs,
-            args.reward_weights,
+            batch=batch,
+            texts=all_completion_texts,
+            indices=batch_indices,
+            reward_funcs=reward_funcs,
+            reward_weights=args.reward_weights,
+            advantage_epsilon=args.advantage_epsilon,
         )
 
         lvalue, toks, metrics, grad_accum = step(

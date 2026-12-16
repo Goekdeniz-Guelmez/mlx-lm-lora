@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Callable
 
+from .mlx_lm_compat import ssm_module
+
 
 def set_ssm_attention_chunk_size(chunk_size: int) -> None:
     """Override the SSM fallback block size in the current Python process.
@@ -21,7 +23,7 @@ def set_ssm_attention_chunk_size(chunk_size: int) -> None:
     if chunk_size < 1:
         raise ValueError("ssm_attention_chunk_size must be a positive integer")
 
-    from mlx_lm.models import ssm
+    ssm = ssm_module()
 
     original: Callable = getattr(ssm, "_mlx_lm_lora_original_ssm_attn", ssm.ssm_attn)
     ssm._mlx_lm_lora_original_ssm_attn = original
