@@ -65,8 +65,39 @@ class R1RewardFunctionsTest(unittest.TestCase):
     def test_extract_xml_answer_strips_whitespace(self):
         self.assertEqual(rewards.r1_extract_xml_answer("x<answer> 42 </answer>y"), "42")
 
-    def test_extract_xml_answer_without_tags_returns_text(self):
-        self.assertEqual(rewards.r1_extract_xml_answer(" plain "), "plain")
+    def test_extract_xml_answer_requires_a_closed_block(self):
+        self.assertEqual(rewards.r1_extract_xml_answer(" plain "), "")
+        self.assertEqual(rewards.r1_extract_xml_answer("<answer>42"), "")
+
+    def test_extract_xml_answer_takes_the_first_block(self):
+        self.assertEqual(
+            rewards.r1_extract_xml_answer("<answer>7</answer> <answer>42</answer>"),
+            "7",
+        )
+
+    def test_accuracy_reward_rejects_untagged_truncated_and_late_answers(self):
+        """Issue #116: these completions used to earn the full 2.0."""
+        completions = [
+            "<reasoning>6*7=42</reasoning>\n<answer>42</answer>",
+            "42",
+            "<answer>7</answer> ... <answer>42</answer>",
+            "<reasoning>6*7=42</reasoning>\n<answer>42",
+        ]
+        self.assertEqual(
+            rewards.r1_accuracy_reward_func(["q"] * 4, completions, ["42"] * 4),
+            [2.0, 0.0, 0.0, 0.0],
+        )
+
+    def test_accuracy_reward_compares_numbers_by_value(self):
+        completions = ["<answer>1,000</answer>", "<answer>$12.</answer>"]
+        self.assertEqual(
+            rewards.r1_accuracy_reward_func(["q"] * 2, completions, ["1000", "12"]),
+            [2.0, 2.0],
+        )
+        self.assertEqual(
+            rewards.r1_accuracy_reward_func(["q"], ["<answer>12</answer>"], ["13"]),
+            [0.0],
+        )
 
     def test_integer_reward_accepts_only_nonempty_digits(self):
         completions = ["<answer>42</answer>", "<answer>-1</answer>", ""]

@@ -75,14 +75,27 @@ def list_available_reward_functions() -> List[str]:
     return list(REWARD_REGISTRY.keys())
 
 
+_ANSWER_BLOCK = re.compile(r"<answer>(.*?)</answer>", re.DOTALL)
+_NUMBER = re.compile(r"[-+]?(\d+(\.\d*)?|\.\d+)")
+
+
 def r1_extract_xml_answer(text: str) -> str:
-    try:
-        answer = text.split("<answer>")[-1]
-        answer = answer.split("</answer>")[0]
-        return answer.strip()
-    except:
-        print("r1_extract_xml_answer returned empty string")
-        return ""
+    """Return the first closed ``<answer>...</answer>`` block, stripped.
+
+    Untagged text and an unclosed (truncated) ``<answer>`` yield ``""``, so
+    they earn no answer-based reward.
+    """
+    match = _ANSWER_BLOCK.search(text or "")
+    return match.group(1).strip() if match else ""
+
+
+def _normalize_answer(text: str) -> str:
+    """Compare numbers by value: drop ``$``, thousands commas, a trailing period."""
+    text = text.strip()
+    number = text.replace("$", "").replace(",", "").rstrip(".").strip()
+    if _NUMBER.fullmatch(number):
+        return repr(float(number))
+    return text
 
 
 @register_reward_function()
@@ -103,7 +116,8 @@ def r1_accuracy_reward_func(
         return [0.0] * len(prompts)
     extracted_responses = [r1_extract_xml_answer(r) for r in completions]
     return [
-        2.0 if r and a and r == a else 0.0 for r, a in zip(extracted_responses, answer)
+        2.0 if r and a and _normalize_answer(r) == _normalize_answer(a) else 0.0
+        for r, a in zip(extracted_responses, answer)
     ]
 
 
