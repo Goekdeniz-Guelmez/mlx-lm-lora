@@ -446,7 +446,8 @@ def default_loss(model, batch, lengths, cache=None):
 
     loss = nn.losses.cross_entropy(logits, targets) * mask
     ntoks = mask.sum()
-    loss = loss.astype(mx.float32).sum() / ntoks
+    # ntoks == 0 when the whole prompt-masked chunk lies inside the prompt
+    loss = loss.astype(mx.float32).sum() / mx.maximum(ntoks, 1)
     return loss, ntoks
 
 
@@ -471,7 +472,7 @@ def chunked_nll_loss(model, batch, lengths, cache=None):
         )
         loss_sum += (chunk_loss * mask[:, start:end]).astype(mx.float32).sum()
 
-    return loss_sum / ntoks, ntoks
+    return loss_sum / mx.maximum(ntoks, 1), ntoks
 
 
 def dft_loss(model, batch, lengths, cache=None):
@@ -491,7 +492,9 @@ def dft_loss(model, batch, lengths, cache=None):
     ).squeeze(-1)
     weights = mx.stop_gradient(mx.exp(logprobs))
     ntoks = mask.sum()
-    loss = (-(weights * logprobs) * mask).astype(mx.float32).sum() / ntoks
+    loss = (-(weights * logprobs) * mask).astype(mx.float32).sum() / mx.maximum(
+        ntoks, 1
+    )
     return loss, ntoks
 
 
@@ -701,8 +704,9 @@ def train_sft(
             if seq_grad_accum is None:
                 seq_grad_accum = grad
             else:
-                scale_grad = toks / n_tokens
-                scale_accum = prev_n_tokens / n_tokens
+                denom = mx.maximum(n_tokens, 1)
+                scale_grad = toks / denom
+                scale_accum = prev_n_tokens / denom
                 seq_grad_accum = tree_map(
                     lambda g, acc: scale_grad * g + scale_accum * acc,
                     grad,
@@ -718,7 +722,7 @@ def train_sft(
             if end >= seq_length:
                 break
 
-        lvalue = losses / n_tokens
+        lvalue = losses / mx.maximum(n_tokens, 1)
         toks = n_tokens
         grad = seq_grad_accum
 
